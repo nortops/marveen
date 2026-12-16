@@ -121,7 +121,10 @@ describe('scripts/channels.sh binding', () => {
     expect(SRC).toContain('STATE_DIR_ENV="${STATE_DIR_ENV}${STATE_OBSERVER_ENV}"')
     const lines = SRC.split('\n').filter((l) => l.includes('$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG}'))
     expect(lines).toHaveLength(2)
-    for (const l of lines) expect(l).toContain('${STATE_DIR_ENV}${MCP_BATCH_ENV}')
+    // CHANNELEXTRASTATEDIR1111 (our own fork feature) can fold an optional ${EXTRA_STATE_DIR_ENV}
+    // between the two: still correct, so the adjacency check tolerates it instead of requiring the
+    // vanilla upstream literal.
+    for (const l of lines) expect(l).toMatch(/\$\{STATE_DIR_ENV\}(\$\{EXTRA_STATE_DIR_ENV\})?\$\{MCP_BATCH_ENV\}/)
     // the fold comes after the helper call and before the first launch command
     expect(SRC.indexOf('STATE_DIR_ENV="${STATE_DIR_ENV}${STATE_OBSERVER_ENV}"')).toBeGreaterThan(SRC.indexOf('main-agent-state-observer.mjs" "$MAIN_AGENT_STATE_OBSERVER"'))
     expect(SRC.indexOf('STATE_DIR_ENV="${STATE_DIR_ENV}${STATE_OBSERVER_ENV}"')).toBeLessThan(SRC.indexOf('$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG}'))
