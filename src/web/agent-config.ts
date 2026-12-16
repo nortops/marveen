@@ -1,3 +1,4 @@
+import { validateAgentEngine, resolveAgentEngine, codexLaunchValues, resolveCodexConfigDir, resolveCodexIdentity, resolveCodexSandbox, type AgentEngineConfig, type CodexSandboxProfile } from './agent-engine.js'
 import { readFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
@@ -6,10 +7,10 @@ import { atomicWriteFileSync } from './atomic-write.js'
 import { readEnvFile } from '../env.js'
 import { getEffectiveSettingValue } from '../settings-store.js'
 import { parseExtraChannels, wantsGromzo } from './agent-extra-channels.js'
-import type { ChannelProviderType } from '../channel-provider.js'
+import { channelStateDir, readChannelToken, type ChannelProviderType } from '../channel-provider.js'
 import { logger } from '../logger.js'
 import { safeJoin } from './sanitize.js'
-import { isHiddenByInstallMarker } from './agent-package/marker.js'
+import { hasPackageManifestFile, isHiddenByInstallMarker, startsWithPackageShell } from './agent-package/marker.js'
 import { isValidModelId, InvalidModelIdError } from '../model-id.js'
 import {
   resolveAgentModelFromConfig,
@@ -20,6 +21,15 @@ import {
 } from '../model-profiles.js'
 import { expandAndValidateConfigDir, hasParentTraversal } from '../config-dir-path.js'
 import { readSenderRoleGates, senderRoleGatesPath, storedGateConfig, UNREADABLE_GATES_POLICY } from './sender-role-gate-store.js'
+import {
+  ENGINE_BOUNDARY_KEYS, boundaryConfigInput, engineBoundaryPath, hasCodexTrace, readEngineBoundaryStore,
+  recordFromEngineConfig, recordFromUnconfirmedConfig, withoutBoundaryKeys, type BoundaryRecord, type PendingField,
+} from './agent-engine-boundary.js'
+import {
+  isValidPitchSemitones, isValidSpeed,
+  VOICE_PITCH_DEFAULT, VOICE_PITCH_MIN, VOICE_PITCH_MAX,
+  VOICE_SPEED_DEFAULT, VOICE_SPEED_MIN, VOICE_SPEED_MAX,
+} from './voice-style.js'
 
 export const AGENTS_BASE_DIR = join(PROJECT_ROOT, 'agents')
 
@@ -217,11 +227,13 @@ export function readAgentDisplayName(name: string): string {
   return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
+/** An empty name removes the key, so readAgentDisplayName falls back to the title-cased id again (AGENTRENAME1125). */
 export function writeAgentDisplayName(name: string, displayName: string): void {
   const configPath = join(agentDir(name), 'agent-config.json')
   let config: Record<string, unknown> = {}
   config = readJsonObjectForWrite(configPath)
-  config.displayName = displayName
+  if (displayName === '') delete config.displayName
+  else config.displayName = displayName
   atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
 }
 
@@ -303,8 +315,10 @@ export function readAgentClaudeConfigDir(name: string): string | null {
 // launch command (shQuoted), so it is validated strictly too.
 
 // ssh alias or user@host. NO ':' -- `ssh host:port` is not valid syntax; the
-// port belongs in the ~/.ssh/config `Port` directive.
-const REMOTE_HOST_ALLOWED = /^[A-Za-z0-9_.@-]+$/
+// port belongs in the ~/.ssh/config `Port` directive. No leading '-': the host is
+// an ssh argv element with no `--` before it, so `-Jx` or `-oX` would be read as
+// an ssh option, not a destination.
+const REMOTE_HOST_ALLOWED = /^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$/
 // Absolute path only. Tilde is rejected: a `~/proj` workdir would encode to
 // `~-proj` for the --continue probe but Claude Code stores the tilde-EXPANDED
 // path as `-home-user-proj`, so the probe would never match and --continue would
@@ -542,6 +556,38 @@ export function writeAgentCodeMode(name: string, enabled: boolean): void {
   atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
 }
 
+// Per-agent Claude Code skillOverrides (skill name -> listing mode). Merged by skill name over the shared
+// ~/.claude/settings.json skillOverrides when the isolated config dir is provisioned, the agent's value winning.
+// "on" is the default (an absent name), so only the three narrowing values are accepted.
+export const SKILL_OVERRIDE_VALUES = ['name-only', 'user-invocable-only', 'off'] as const
+
+/** null when valid, else the reason. An empty object is valid (it clears the field). */
+export function skillOverridesError(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'skillOverrides must be an object of skill name -> mode'
+  for (const [k, v] of Object.entries(value)) {
+    if (!k.trim()) return 'skillOverrides: empty skill name'
+    if (!(SKILL_OVERRIDE_VALUES as readonly unknown[]).includes(v)) return `skillOverrides.${k}: must be one of ${SKILL_OVERRIDE_VALUES.join(', ')}`
+  }
+  return null
+}
+
+export function readAgentSkillOverrides(name: string): Record<string, string> | null {
+  try {
+    const value = JSON.parse(readFileOr(join(agentDir(name), 'agent-config.json'), '{}')).skillOverrides
+    if (skillOverridesError(value) === null && Object.keys(value).length) return value as Record<string, string>
+  } catch { /* fall through */ }
+  return null
+}
+
+// An empty object or null removes the key.
+export function writeAgentSkillOverrides(name: string, overrides: Record<string, string> | null): void {
+  const configPath = join(agentDir(name), 'agent-config.json')
+  const config = readJsonObjectForWrite(configPath)
+  if (overrides && Object.keys(overrides).length) config.skillOverrides = overrides
+  else delete config.skillOverrides
+  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+}
+
 // CODEMODEFLAG1119 (Q1): the mode the agent was last LAUNCHED in, recorded by startAgentProcess. A Code Mode session
 // resumed without Code Mode refuses to start, and a session started without it resumes without it even with the
 // variable set; so when the switch differs from this record the next start is fresh. Missing = launched without.
@@ -560,6 +606,24 @@ export function writeAgentCodeModeLaunched(name: string, launched: boolean): voi
   atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
 }
 
+// The projects root (<claude config dir>/projects) the agent was last LAUNCHED with, recorded by startAgentProcess.
+// `--continue` resumes the newest conversation of the current root's folder, which after a config dir switch can be
+// much older than the agent's real last run in the other dir; so when the root differs from this record the next
+// start is fresh. Missing = no record yet (the decision stays as it was).
+export function readAgentProjectsRootLaunched(name: string): string | null {
+  try {
+    const v = JSON.parse(readFileOr(join(agentDir(name), 'agent-config.json'), '{}')).projectsRootLaunched
+    return typeof v === 'string' && v !== '' ? v : null
+  } catch { return null }
+}
+
+export function writeAgentProjectsRootLaunched(name: string, projectsRoot: string): void {
+  const configPath = join(agentDir(name), 'agent-config.json')
+  const config = readJsonObjectForWrite(configPath)
+  config.projectsRootLaunched = projectsRoot
+  atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+}
+
 // Opt-in per-agent agent-state-observer mod (default OFF, MODSTERMEK1005).
 // When true the launcher loads plugins/agent-state-observer for this agent's
 // session (see state-observer.ts for the version gate and what it writes).
@@ -568,6 +632,18 @@ export function readAgentStateObserver(name: string): boolean {
   try {
     const config = JSON.parse(readFileOr(configPath, '{}'))
     return config.stateObserver === true
+  } catch { /* fall through */ }
+  return false
+}
+
+// Opt-in per-agent export of the connectors.hu vault token (default OFF).
+// When true the launcher exports CONNECTORS_HU_TOKEN into this agent's session
+// (see connectors-hu-token-env.ts). Anything but a literal `true` is off.
+export function readAgentConnectorsHuToken(name: string): boolean {
+  const configPath = join(agentDir(name), 'agent-config.json')
+  try {
+    const config = JSON.parse(readFileOr(configPath, '{}'))
+    return config.connectorsHuToken === true
   } catch { /* fall through */ }
   return false
 }
@@ -837,6 +913,11 @@ export interface AgentVoiceConfig {
   // Undefined = follow the install-wide VOICE_TRANSCRIBE_INBOUND default (off
   // unless configured). Irrelevant for 'voice'/'auto', which always transcribe.
   transcribeInbound?: boolean
+  // Pitch shift in semitones (-6..+6) and tempo factor (0.8..1.25) applied to
+  // the Piper output at the ogg/opus conversion. Reads always fill them in
+  // (defaults 0 and 1.0); only non-default values are stored on disk.
+  pitchSemitones?: number
+  speed?: number
 }
 
 // Canonical set of bundled voice model identifiers (basename without .onnx).
@@ -851,6 +932,8 @@ const VALID_RESPONSE_MODES = new Set<VoiceResponseMode>(['text', 'voice', 'auto'
 export const DEFAULT_VOICE_CONFIG: AgentVoiceConfig = {
   responseMode: 'text',
   voiceModel: 'hu_HU-imre-medium',
+  pitchSemitones: VOICE_PITCH_DEFAULT,
+  speed: VOICE_SPEED_DEFAULT,
 }
 
 export function readAgentVoiceConfig(name: string): AgentVoiceConfig {
@@ -868,6 +951,9 @@ export function readAgentVoiceConfig(name: string): AgentVoiceConfig {
       // Only a real boolean counts; anything else (a string "true", a number)
       // is treated as unset rather than guessed at.
       ...(typeof vc.transcribeInbound === 'boolean' ? { transcribeInbound: vc.transcribeInbound } : {}),
+      // Out-of-range or non-numeric values fall back to neutral (no styling).
+      pitchSemitones: isValidPitchSemitones(vc.pitchSemitones) ? vc.pitchSemitones : VOICE_PITCH_DEFAULT,
+      speed: isValidSpeed(vc.speed) ? vc.speed : VOICE_SPEED_DEFAULT,
     }
   } catch {
     return { ...DEFAULT_VOICE_CONFIG }
@@ -884,15 +970,26 @@ export function writeAgentVoiceConfig(name: string, patch: Partial<AgentVoiceCon
   if (patch.transcribeInbound !== undefined && typeof patch.transcribeInbound !== 'boolean') {
     throw new Error(`Invalid transcribeInbound: ${String(patch.transcribeInbound)}`)
   }
+  if (patch.pitchSemitones !== undefined && !isValidPitchSemitones(patch.pitchSemitones)) {
+    throw new Error(`Invalid pitchSemitones: ${String(patch.pitchSemitones)} (expected a number ${VOICE_PITCH_MIN}..${VOICE_PITCH_MAX})`)
+  }
+  if (patch.speed !== undefined && !isValidSpeed(patch.speed)) {
+    throw new Error(`Invalid speed: ${String(patch.speed)} (expected a number ${VOICE_SPEED_MIN}..${VOICE_SPEED_MAX})`)
+  }
   const configPath = join(agentConfigRoot(name), 'agent-config.json')
   let config: Record<string, unknown> = {}
   config = readJsonObjectForWrite(configPath)
   const current = readAgentVoiceConfig(name)
   const transcribeInbound = patch.transcribeInbound ?? current.transcribeInbound
+  const pitchSemitones = patch.pitchSemitones ?? current.pitchSemitones ?? VOICE_PITCH_DEFAULT
+  const speed = patch.speed ?? current.speed ?? VOICE_SPEED_DEFAULT
   config.voice = {
     responseMode: patch.responseMode ?? current.responseMode,
     voiceModel: patch.voiceModel ?? current.voiceModel,
     ...(transcribeInbound !== undefined ? { transcribeInbound } : {}),
+    // Neutral values are not persisted, so setting them back to the default clears them.
+    ...(pitchSemitones !== VOICE_PITCH_DEFAULT ? { pitchSemitones } : {}),
+    ...(speed !== VOICE_SPEED_DEFAULT ? { speed } : {}),
   }
   atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
 }
@@ -1099,4 +1196,111 @@ export function writeAgentCustomProvider(name: string, id: string | null): void 
   if (id && id.trim()) config.customProvider = id.trim()
   else delete config.customProvider
   atomicWriteFileSync(configPath, JSON.stringify(config, null, 2))
+}
+
+export function validateAgentEngineConfig(name: string, config: Record<string, unknown>): AgentEngineConfig {
+  const resolved = validateAgentEngine(config)
+  if (resolved.engine === 'codex') {
+    const providers: ChannelProviderType[] = ['telegram', 'slack', 'discord', 'googlechat', 'teams', 'gromzo']
+    const hasChannel = name === MAIN_AGENT_ID || providers.some(provider =>
+      readChannelToken(provider, join(channelStateDir(provider, agentDir(name)), '.env')) !== null)
+    const validated = validateAgentEngine(config, hasChannel)
+    // The Codex CLI does not expand @ imports in AGENTS.md, so the package layer would silently not load.
+    const dir = agentDir(name)
+    let hasPackageShell = false
+    try { hasPackageShell = startsWithPackageShell(readFileSync(join(dir, 'CLAUDE.md'))) } catch { /* Unreadable means no shell. */ }
+    if (hasPackageManifestFile(dir) || hasPackageShell) {
+      throw new Error('Codex agents cannot be package agents: the Codex CLI does not expand the PACKAGE.md and LOCAL.md import lines of CLAUDE.md')
+    }
+    return validated
+  }
+  return resolved
+}
+
+function readAgentConfigObject(name: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(readFileOr(join(agentConfigRoot(name), 'agent-config.json'), '{}'))
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+  } catch { /* Malformed JSON has the same defaults as an absent config. */ }
+  return {}
+}
+
+function resolveBoundaryRecord(name: string, record: BoundaryRecord): AgentEngineConfig {
+  // Same resolve path as the engine itself, so an invalid stored value is a fault (readAgentEngineConfigSafe demotes
+  // the agent to claude, and the start refuses) instead of a silent default. The message names the agent.
+  try {
+    const engine = resolveAgentEngine(record.engine)
+    const resolved: AgentEngineConfig = {
+      engine,
+      codexConfigDir: resolveCodexConfigDir(record.codexConfigDir),
+      codexIdentity: resolveCodexIdentity(record.codexIdentity, engine),
+      codexSandbox: resolveCodexSandbox(record.codexSandbox, engine),
+      ...codexLaunchValues(record as unknown as Record<string, unknown>, engine),
+    }
+    if (Array.isArray(record.pending) && record.pending.length) {
+      resolved.pending = record.pending.filter((f): f is PendingField => f === 'engine' || f === 'codexSandbox')
+      if (!resolved.pending.length) resolved.pending = ['engine']
+    }
+    return resolved
+  } catch (err) {
+    throw new Error(`agent ${name}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const boundaryDivergenceWarnings = new Set<string>()
+
+// CODEXCONFHATAR1212: the boundary fields come ONLY from the store (agent-engine-boundary.ts), never from the agent's
+// own agent-config.json. A file value that differs is ignored, with one log line per agent and value.
+export function readAgentEngineConfig(name: string): AgentEngineConfig {
+  const store = readEngineBoundaryStore()
+  if (!store.ok) throw new Error(`agent ${name}: the engine boundary store ${engineBoundaryPath()} is unreadable`)
+  const file = readAgentConfigObject(name)
+  const record = Object.hasOwn(store.agents, name) ? store.agents[name] : undefined
+  if (!record) {
+    // No owner-written record: only a plain claude agent starts. Anything else the file says (another engine, a
+    // claude engine beside a Codex trace) is the agent folder's own word, so it waits for the owner.
+    const derived = recordFromUnconfirmedConfig(file, { codexTrace: hasCodexTrace(name, agentConfigRoot(name)), origin: 'migration' })
+    const plain: AgentEngineConfig = { engine: 'claude', codexConfigDir: null, codexIdentity: 'seat', codexSandbox: 'full-access' }
+    if (derived.engine === 'claude' && !derived.pending) return plain
+    // The engine waits as claude, and no Codex value of the file comes over (Dani B1): the owner's one-click
+    // confirmation starts a plain claude agent, and an owner PUT that sets codex builds on the defaults, never the file's.
+    return { ...plain, pending: ['engine'] }
+  }
+  const resolved = resolveBoundaryRecord(name, record)
+  const stored = boundaryConfigInput(record)
+  for (const key of ENGINE_BOUNDARY_KEYS) {
+    if (!Object.hasOwn(file, key) || file[key] === null) continue
+    if (key === 'codexIdentity' && file[key] === 'seat' && stored[key] === undefined) continue
+    if (JSON.stringify(file[key]) === JSON.stringify(stored[key])) continue
+    const warnKey = JSON.stringify([name, key, file[key]])
+    if (boundaryDivergenceWarnings.has(warnKey)) continue
+    boundaryDivergenceWarnings.add(warnKey)
+    logger.warn({ name, field: key }, 'agent-config.json differs from the engine boundary store; the store value is used')
+  }
+  return resolved
+}
+
+/** What validateAgentEngineConfig checks at start: the store's boundary values over the file's other fields (the
+ *  file may still refuse a Codex launch, e.g. a channel binding, but never choose a boundary value). */
+export function engineValidationInput(name: string, engineConfig: AgentEngineConfig): Record<string, unknown> {
+  return {
+    ...withoutBoundaryKeys(readJsonObjectForWrite(join(agentConfigRoot(name), 'agent-config.json'))),
+    ...boundaryConfigInput(recordFromEngineConfig(engineConfig, 'api')),
+  }
+}
+
+const invalidEngineWarnings = new Set<string>()
+
+export function readAgentEngineConfigSafe(name: string): AgentEngineConfig {
+  try {
+    return readAgentEngineConfig(name)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    const key = JSON.stringify([name, message])
+    if (!invalidEngineWarnings.has(key)) {
+      invalidEngineWarnings.add(key)
+      logger.warn({ name, err: message }, 'agent-config.json engine is invalid; supervising the agent as claude')
+    }
+    return { engine: 'claude', codexConfigDir: null, codexIdentity: 'seat', codexSandbox: 'full-access' }
+  }
 }

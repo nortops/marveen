@@ -1,10 +1,13 @@
+import { contextGuardSupportsEngine } from '../context-guard.js'
+import { readAgentEngineConfigSafe } from './agent-config.js'
 import { statSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
+import { homedir } from 'node:os'
 import { logger } from '../logger.js'
 import { BOT_NAME, MAIN_AGENT_ID, PROJECT_ROOT } from '../config.js'
 import { hardRestartMarveenChannels, lastMainRespawnAt, MARVEEN_POST_RESPAWN_GRACE_MS, markAgentRestartPending, readConfiguredMainModel } from './channel-monitor.js'
 import { shouldDeferForRecentRespawn } from './stuck-tool-call-watcher.js'
-import { listAgentNames, listAllAgentNames, agentDir, readAgentModel, readAgentRemoteHost, readAgentWorksourceChannel } from './agent-config.js'
+import { listAgentNames, listAllAgentNames, agentDir, readAgentModel, readAgentRemoteHost, readAgentWorksourceChannel, readAgentCustomProvider, readAgentCustomProviderContextTokens } from './agent-config.js'
 import { configDirFor } from './main-transcript-root.js'
 import {
   agentRunState,
@@ -22,7 +25,7 @@ import { deliverWhenReady, RESUME_DELIVERY_OPTIONS } from './resume-delivery.js'
 import { notifyChannel } from '../notify.js'
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { detectPaneState, hasBackgroundWork, paneShowsContextSaturation, paneShowsContextSaturationHardError } from '../pane-state.js'
-import { readContextTokensFromProjectDir, readActiveModelFromProjectDir, readTranscriptMtimeFromProjectDir, readTranscriptTailFromProjectDir, readLastTurnActivityMs } from './active-model.js'
+import { readContextTokensFromProjectDir, readAutoCompactPointFromProjectDir, readActiveModelFromProjectDir, readTranscriptMtimeFromProjectDir, readTranscriptTailFromProjectDir, readLastTurnActivityMs } from './active-model.js'
 import { readContextGuardConfig } from './context-guard-store.js'
 import { agentHeavyJobs, gateAlive, heavyJobPaths, liveHeavyJobDeps, sessionPanePids, type GatedJob } from './heavy-job-owner.js'
 import {
@@ -62,6 +65,10 @@ import {
   withLaunchWindowMarker,
   isKnownContextModel,
   calibrateLimit,
+  capAtCompaction,
+  defaultCompactPoint,
+  parseAutoCompactWindow,
+  compactPointForWindow,
   handoffStaleMinutes,
   applyDailyHandoffSkipSweep,
   applyPeriodicHandoffSkipSweep,
@@ -155,7 +162,8 @@ function dropPendingResume(name: string, why: string): void {
  * Returns the re-armed agent names. Exported for the regression test.
  */
 export function restorePendingResumes(nowMs: number): string[] {
-  pendingResumes = readPendingResumes()
+  pendingResumes = Object.fromEntries(Object.entries(readPendingResumes()).filter(([name]) =>
+    contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)))
   const { live, expired } = restorableResumeStates(pendingResumes, nowMs)
   let clamped = false
   for (const [name, st] of live) {
@@ -782,6 +790,7 @@ export async function reportResumeGiveUp(name: string): Promise<void> {
 
 /** Raw observed context size (tokens) for the idle-flush tier's absolute threshold. */
 export function measureContextTokens(name: string): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const tokens = readContextTokensFromProjectDir(workingDirFor(name), configDirFor(name))
   return tokens !== null && tokens > 0 ? tokens : null
 }
@@ -793,6 +802,7 @@ export function measureContextTokens(name: string): number | null {
  * a wrong clock must not be able to trigger a flush.
  */
 export function measureIdleMs(name: string, nowMs: number): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const mtime = readTranscriptMtimeFromProjectDir(workingDirFor(name), configDirFor(name))
   if (mtime === null) return null
   return Math.max(0, nowMs - mtime)
@@ -815,20 +825,64 @@ function guardModelFor(name: string): string {
 /** CTXUNKNOWNMODEL1122: true when the pct is measured against the 200k fallback of a model id the guard does not know
  *  (no limitTokens pinned). The dashboard badge says so. */
 export function contextWindowAssumed(name: string, cfgLimit: number | null): boolean {
-  return !cfgLimit && !isKnownContextModel(guardModelFor(name))
+  return !cfgLimit && customProviderWindow(name) === null && !isKnownContextModel(guardModelFor(name))
+}
+
+/**
+ * SPLASHCTX1206: the window a custom-provider agent's launch tells Claude Code (customProviderContextTokens, exported
+ * as CLAUDE_CODE_MAX_CONTEXT_TOKENS by agent-process.ts customProviderContextExport and the main agent's helper): the
+ * guard measures against the same number, so the tiers fire for the window the session really has. Null when the
+ * agent has no custom provider or no window set. A pinned limitTokens still wins.
+ */
+export function customProviderWindow(name: string): number | null {
+  return readAgentCustomProvider(name) !== null ? readAgentCustomProviderContextTokens(name) : null
+}
+
+/**
+ * CGCOMPACT1212: where Claude Code auto-compacts this agent's session, in tokens, or null when nothing says. The
+ * smallest of: CLAUDE_CODE_AUTO_COMPACT_WINDOW, an `autoCompactWindow` in the settings files the session reads (the
+ * project root's, the agent's working dir's, and its config root's), and the measured point, the session's own last
+ * automatic compaction (the largest of its last three, see readAutoCompactPointFromProjectDir). The smallest, because a
+ * too-small window makes a handoff early and loud, while a too-large one leaves the guard blind (the calibrateLimit
+ * rule). Per-model `modelSettings` windows are not read; the measured point covers them once the session has
+ * compacted once. The env is the DASHBOARD process's, not the session's launch environment: a value set only where an
+ * agent is launched is seen through its settings files or its measured point, not here.
+ */
+export function compactionPoint(name: string): number | null {
+  const found: number[] = []
+  const add = (v: number | null): void => { if (v !== null) found.push(v) }
+  // A configured value is a WINDOW, not the point: the CLI compacts below it (compactPointForWindow).
+  const addWindow = (w: number | null): void => add(w === null ? null : compactPointForWindow(w))
+  addWindow(parseAutoCompactWindow(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW))
+  const configRoot = configDirFor(name) ?? join(homedir(), '.claude')
+  const files = new Set([
+    join(PROJECT_ROOT, '.claude', 'settings.json'), join(PROJECT_ROOT, '.claude', 'settings.local.json'),
+    join(workingDirFor(name), '.claude', 'settings.json'), join(workingDirFor(name), '.claude', 'settings.local.json'),
+    join(configRoot, 'settings.json'),
+  ])
+  for (const f of files) {
+    try { addWindow(parseAutoCompactWindow(JSON.parse(readFileSync(f, 'utf-8'))?.autoCompactWindow)) } catch { /* absent or unreadable */ }
+  }
+  add(readAutoCompactPointFromProjectDir(workingDirFor(name), configDirFor(name)))
+  return found.length > 0 ? Math.min(...found) : null
 }
 
 /** Agent -> model already warned about, so the unknown-model WARN is logged once per agent and model. */
 const unknownModelWarned = new Map<string, string>()
 
 export function measurePct(name: string, cfgLimit: number | null, opts: { learn?: boolean } = {}): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const workingDir = workingDirFor(name)
   const configDir = configDirFor(name)
   const tokens = readContextTokensFromProjectDir(workingDir, configDir)
   if (tokens === null || tokens <= 0) return null
   let limit: number
+  const declared = cfgLimit ? null : customProviderWindow(name)
   if (cfgLimit) {
     limit = cfgLimit
+  } else if (declared !== null) {
+    // The window the launch declared: a stated number, so no calibration and no unknown-model warning.
+    limit = declared
   } else {
     const model = guardModelFor(name)
     if (!isKnownContextModel(model) && unknownModelWarned.get(name) !== model) {
@@ -843,6 +897,9 @@ export function measurePct(name: string, cfgLimit: number | null, opts: { learn?
     // window the previous session already proved (see HighwaterMap above).
     limit = calibrateLimit(observedHighwater(name, model, tokens, opts.learn !== false), contextLimitForModel(model))
   }
+  // CGCOMPACT1212: a declared or inferred window is capped where the CLI compacts; a pinned limitTokens is not. With
+  // nothing set or measured, an Anthropic 1M model takes the documented default point (an inferred window only).
+  if (!cfgLimit) limit = capAtCompaction(limit, compactionPoint(name) ?? (declared === null ? defaultCompactPoint(guardModelFor(name)) : null))
   return tokens / limit
 }
 
@@ -909,6 +966,7 @@ function settleResumeLoop(name: string, token: number, why: string): void {
  * Idempotent per obligation. Fire-and-forget; every outcome is logged.
  */
 function startResumeDelivery(name: string): void {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return
   const entry = pendingResumes[name]
   if (!entry || resumeLoops.get(name) === entry.restartedAtMs) return
   const token = entry.restartedAtMs
@@ -950,7 +1008,7 @@ function startResumeDelivery(name: string): void {
           resumeSending.delete(name)
         }
       },
-      stillOwed: () => pendingResumes[name]?.restartedAtMs === token && guardStates.get(name)?.phase === 'await-ready',
+      stillOwed: () => contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine) && pendingResumes[name]?.restartedAtMs === token && guardStates.get(name)?.phase === 'await-ready',
     },
   ).then((res) => {
     // 'sent' was settled inside send, before the claim was released.
@@ -983,7 +1041,7 @@ async function performRestart(name: string): Promise<void> {
     // (and warns + falls back to a pane respawn if the plist is absent), uses
     // respawn-pane-FRESH on Linux -- fresh is exactly what the guard wants --
     // and writes the shared respawn stamp so the other respawners defer to us.
-    const res = hardRestartMarveenChannels()
+    const res = await hardRestartMarveenChannels()
     if (!res.ok) throw new Error(res.error ?? 'main channels hard restart failed')
   } else {
     // DANICTXHUROK906: claim the reconcile grace window BEFORE the stop, so
@@ -1047,6 +1105,7 @@ export function restartLossLine(
 export const RESTART_TURN_QUIET_MS = 20_000
 
 async function checkAgent(name: string, nowMs: number): Promise<void> {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return
   const cfg = readContextGuardConfig(name)
   const state = guardStates.get(name) ?? INITIAL_GUARD_STATE
 
@@ -1704,7 +1763,7 @@ export function getContextGuardStatus(): Array<{
   cooldownUntilMs?: number
 }> {
   const names = [MAIN_AGENT_ID, ...listAgentNames()]
-  return names.map((name) => {
+  return names.filter(name => contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)).map((name) => {
     const state = guardStates.get(name)
     const cfg = readContextGuardConfig(name)
     const remote = name !== MAIN_AGENT_ID && !!readAgentRemoteHost(name)
@@ -1767,6 +1826,7 @@ export function guardSweepAgentNames(): string[] {
  * aside so both mechanisms never simultaneously touch the pane.
  */
 export function getHardGuardPhase(name: string): string {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return 'idle'
   return guardStates.get(name)?.phase ?? 'idle'
 }
 
@@ -1800,6 +1860,7 @@ function lapsed(name: string, phase: string, untilMs: number, nowMs: number): nu
  *   lapses, with one warn, and the agent's rows flow again (fail-open).
  */
 export function contextGuardDeliveryHold(name: string, nowMs: number): DeliveryHold | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   if (resumeSending.has(name)) {
     const owed = pendingResumes[name]
     // No owed resume while one is being sent should not happen; if it does, hold nothing.
@@ -1823,7 +1884,9 @@ export function startContextGuardRunner(): NodeJS.Timeout {
   try {
     // The re-armed obligations are delivered NOW, not at the first sweep 4.5
     // minutes later.
-    for (const name of restorePendingResumes(Date.now())) startResumeDelivery(name)
+    for (const name of restorePendingResumes(Date.now())) {
+      if (contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) startResumeDelivery(name)
+    }
   }
   catch (err) { logger.warn({ err }, 'context-guard: pending-resume restore failed') }
   let tickRunning = false
@@ -1854,3 +1917,5 @@ export function startContextGuardRunner(): NodeJS.Timeout {
   setTimeout(whileNotFrozen('context-guard', sweep), INITIAL_DELAY_MS)
   return setInterval(whileNotFrozen('context-guard', sweep), INTERVAL_MS)
 }
+
+export { checkAgent as checkContextGuardAgent }

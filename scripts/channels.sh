@@ -66,6 +66,8 @@ _guard_sender() {
 # token and fight over the same getUpdates slot, 409 Conflict in a loop.
 if [ -f "$INSTALL_DIR/.env" ]; then
   MAIN_AGENT_ID="$(grep -E '^MAIN_AGENT_ID=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2-)"
+  # MAINSTATEOBS1212: opt-in (default OFF) to load the agent-state-observer mod into this session; only the literal 1.
+  MAIN_AGENT_STATE_OBSERVER="$(grep -E '^MAIN_AGENT_STATE_OBSERVER=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2-)"
   # Read for _guard_sender() below: it decides whether this script's guard
   # alerts may be sent under the guard's own name or must use the main agent's
   # id. Same read shape as the keys around it, and NOT exported, for the reason
@@ -739,6 +741,13 @@ EXTRA_SETTINGS_FLAG="${EXTRA_SETTINGS_FLAG}$(main_disallowed_tools_flag "$INSTAL
 # replies. Fix is to add the plugin to managed-settings.json (requires sudo).
 # Once that's done, the dev-channels flag is unnecessary -- this is why
 # the earlier DEVCHANNELS_FLAG block was removed.
+#
+# CHANALLOWGUARD1209: say it at launch when the list exists and leaves the primary plugin out (a set-up step for
+# another channel wrote such a list on 2026-12-09, and the next restart was deaf). A warning only: a session that
+# can still answer is better than none, and the dashboard's channel drop guard alerts the owner.
+if [ -n "$PLUGIN_ID" ] && . "$INSTALL_DIR/scripts/channel-allowlist-warn.sh" 2>/dev/null; then
+  channel_allowlist_warning "$INSTALL_DIR" "$PLUGIN_ID" >&2 || true
+fi
 
 # Extra safety net for existing installs whose tmux server already has a
 # polluted global env -- scrub channel tokens so new child sessions don't
@@ -1320,7 +1329,7 @@ if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/agent-process.js" ]; then
   # for ANY future writer to the contract descriptor. Anything that is not the contract line is ignored,
   # and a non-empty output with no contract line in it is reported LOUDLY, because
   # that is the shape that silently disables isolation.
-  _cfg_raw="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-isolated-config.mjs" "$CHANNEL_PROVIDER" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+  _cfg_raw="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-isolated-config.mjs" "$CHANNEL_PROVIDER" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
   _cfg_line="$(printf '%s\n' "$_cfg_raw" | grep -m1 -E '^(explicit|rotated|isolated|token)	/' || true)"
   if [ -n "$_cfg_raw" ] && [ -z "$_cfg_line" ]; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-isolated-config.mjs printed output with NO contract line -- isolation skipped. Raw first line: $(printf '%s\n' "$_cfg_raw" | head -1)" >> "$INSTALL_DIR/store/channels-failures.log"
@@ -1385,7 +1394,7 @@ if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/agent-process.js" ]; then
   # No contract line (no node / stale dist) = the bash fallback below (B's rule), never a guess.
   _ma_mode=""; _ma_dir=""
   if [ -n "$CFG_ENV" ]; then _ma_mode="$_cfg_mode"; _ma_dir="$_cfg_dir"; fi
-  _ma_line="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-auth.mjs" "$_ma_mode" "$_ma_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+  _ma_line="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-auth.mjs" "$_ma_mode" "$_ma_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
   _ma_line="$(printf '%s\n' "$_ma_line" | grep -m1 -E '^main-auth	' || true)"
   if [ -n "$_ma_line" ]; then
     IFS='	' read -r _ma_tag MAIN_AUTH_CONFIGURED MAIN_AUTH_EFFECTIVE MAIN_AUTH_CONFLICT MAIN_AUTH_FAILED <<EOF_MA
@@ -1500,7 +1509,9 @@ EOF_MA
     # arg makes it fall back to ~/.claude.json (the standard path).
     _cp_cfg_dir=""
     [ -d "${_cfg_dir:-}" ] && _cp_cfg_dir="${_cfg_dir:-}"
-    _cp_env="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-custom-provider.mjs" "$_cp_cfg_dir" 2>>"$INSTALL_DIR/store/channels-failures.log")"
+    # CUSTPROVFD3-1125: the prefix on fd 3, the helper's stdout and stderr to the failures log (the isolated-config
+    # contract above): a line a dist module logs to fd 1 can never become part of the launch command.
+    _cp_env="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-custom-provider.mjs" "$_cp_cfg_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2)"
     _cp_rc=$?
     if [ "$_cp_rc" -ne 0 ]; then
       echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: main-agent-custom-provider exited $_cp_rc -- customProvider configured but broken; aborting to avoid silent wrong-backend launch (see channels-failures.log)" >> "$INSTALL_DIR/store/channels-failures.log"
@@ -1709,6 +1720,44 @@ if [ -n "$_extra_state_dirs" ]; then
   done <<< "$_extra_state_dirs"
 fi
 unset _extra_state_dirs _extra_var _extra_dir
+
+# MAINSTATEOBS1212: the agent-state-observer mod for the main session, so the dashboard's quota reading has a
+# mod-state file from the agent that spends the quota. Opt-in: MAIN_AGENT_STATE_OBSERVER=1 in .env (default OFF).
+# The prefix is the very text sub-agents get (stateObserverLaunchEnv, via scripts/main-agent-state-observer.mjs):
+# CLAUDE_CODE_PLUGIN_DIRS + MARVEEN_AGENT_ID + MARVEEN_STATE_OBSERVER_DIR. No other mod uses CLAUDE_CODE_PLUGIN_DIRS
+# in this command (measured by grep 2026-12-12), so there is nothing to append to. Flag off, CLI below 2.1.287 or
+# unmeasurable, no node/dist, or any helper failure: the prefix stays empty and the session starts as before. The
+# contract rides fd 3 (see main-agent-isolated-config.mjs). Accepted: ONE line that starts `export CLAUDE_CODE_PLUGIN_DIRS=`,
+# ends ` && ` and carries no `;`, `&`, `|` or backtick between the two (the helper quotes its own output, so a
+# legitimate value never has them). A flag that is set but is not the literal 1 (e.g. a CRLF-saved `1`) logs one line.
+STATE_OBSERVER_ENV=""
+if [ -n "$MAIN_AGENT_STATE_OBSERVER" ] && [ "$MAIN_AGENT_STATE_OBSERVER" != "1" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: MAIN_AGENT_STATE_OBSERVER is set but is not the literal 1 (a CRLF-saved .env line?) -- observer off." >> "$INSTALL_DIR/store/channels-failures.log"
+fi
+if [ "$MAIN_AGENT_STATE_OBSERVER" = "1" ]; then
+  if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/state-observer.js" ] && [ -f "$INSTALL_DIR/scripts/main-agent-state-observer.mjs" ]; then
+    _so_raw="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-state-observer.mjs" "$MAIN_AGENT_STATE_OBSERVER" "${MAIN_AGENT_ID:-marveen}" "$CLAUDE" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+    case "$_so_raw" in
+      "export CLAUDE_CODE_PLUGIN_DIRS="*" && ")
+        _so_core="${_so_raw#export CLAUDE_CODE_PLUGIN_DIRS=}"
+        _so_core="${_so_core% && }"
+        if [ "$(printf '%s\n' "$_so_raw" | wc -l | tr -d ' ')" = "1" ] && ! printf '%s' "$_so_core" | grep -q '[;&|`]'; then
+          STATE_OBSERVER_ENV="$_so_raw"
+        else
+          echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-state-observer.mjs printed a multi-line or command-separator value -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log"
+        fi
+        ;;
+      "") ;;
+      *) echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-state-observer.mjs printed an unexpected value -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log" ;;
+    esac
+    unset _so_raw _so_core
+    # Fold the prefix into STATE_DIR_ENV (the main session's env-export prefix, which the Teams block above already
+    # extends the same way): both launch commands and every source pin on them stay byte-identical.
+    STATE_DIR_ENV="${STATE_DIR_ENV}${STATE_OBSERVER_ENV}"
+  else
+    echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: MAIN_AGENT_STATE_OBSERVER=1 but node or the dist build is missing -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log"
+  fi
+fi
 
 # P1 FIX: put the Claude auth token into the tmux SERVER global env BEFORE
 # new-session. A new session inherits the tmux SERVER's global environment, not

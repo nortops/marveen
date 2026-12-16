@@ -39,6 +39,7 @@ function scaffold(dir: string): void {
   writeFileSync(join(dir, 'store', 'extra-hooks.json'), '{}')
   writeFileSync(join(dir, 'store', 'autonomy-config.json'), '{}')
   writeFileSync(join(dir, 'store', 'agent-sender-role-gates.json'), '{}')
+  writeFileSync(join(dir, 'store', 'agent-engine-boundary.json'), '{}')
   writeFileSync(join(dir, 'store', 'board-access.json'), '{}')
   writeFileSync(join(dir, 'store', 'colleague-accounts.json'), '{}')
 }
@@ -72,10 +73,10 @@ const ALLOW = { deny: false }
 describe('1. SQL writes on the security tables', () => {
   // APPROVALSLACK1030 (2): approval_slack_posts joins (the posted Slack request the owner's reaction is checked against).
   // SUPPORTKULCS1109 D5: the two support tables joined the list.
-  it('the table list is the decided sixteen (inbound_sig_log: HMACINBOUND1125; custom_commands: CHANINBOUNDFORGE1125; approver_scopes: DELEGAPPROVER1123; approval_teams_cards: TEAMSAPPROVECARD1118; agent_create_specs: AGENTCREATEPR2-1119; approval_gromzo_posts: AGENTCREATEPR3-1119; colleague_sessions: #2929 B1)', () => {
-    expect(SECURITY_TABLES).toEqual(['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'agent_create_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log'])
+  it('the table list is the decided twenty (voice_action_specs: VOICEACTION1204; schedule_change_specs: SCHEDPROPOSAL1126; approval_telegram_posts, approval_telegram_state: APPROVALTGBOT1128; inbound_sig_log: HMACINBOUND1125; custom_commands: CHANINBOUNDFORGE1125; approver_scopes: DELEGAPPROVER1123; approval_teams_cards: TEAMSAPPROVECARD1118; agent_create_specs: AGENTCREATEPR2-1119; approval_gromzo_posts: AGENTCREATEPR3-1119; colleague_sessions: #2929 B1)', () => {
+    expect(SECURITY_TABLES).toEqual(['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'approval_telegram_posts', 'approval_telegram_state', 'agent_create_specs', 'schedule_change_specs', 'voice_action_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log'])
   })
-  for (const t of ['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'agent_create_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log']) {
+  for (const t of ['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'approval_telegram_posts', 'approval_telegram_state', 'agent_create_specs', 'schedule_change_specs', 'voice_action_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log']) {
     it.each([
       `UPDATE ${t} SET x=1`,
       `INSERT INTO ${t} VALUES (1)`,
@@ -221,15 +222,21 @@ describe('2. file-level writes of the database', () => {
 
 describe('3. this install\'s gate wiring and autonomy levels', () => {
   const REL = ['.claude/settings.json', '.claude/settings.local.json', 'scripts/hooks/gate.py', 'scripts/hooks/new.py',
-    'scripts/self-pace-gate.mjs', 'store/extra-hooks.json', 'store/autonomy-config.json',
+    // MAINEXTRAHOOKS1123: store/extra-hooks.json left this list: on the sub-agent list always, on the main agent's while
+    // the owner's switch is off (EXTRA_HOOKS_PAIR, db-write-gate-main-extra-hooks.test.ts)
+    'scripts/self-pace-gate.mjs', 'store/autonomy-config.json',
     // GROMZOGATECONF1030 (c), Samu 59516: the sub-agents' sender-role gates, only the dashboard writes them.
     'store/agent-sender-role-gates.json',
+    // CODEXCONFHATAR1212: the agents' engine boundary, only the dashboard writes it.
+    'store/agent-engine-boundary.json',
     // APPROVALSLACK1030, Samu 66026: NOTIFY_SLACK_TARGET there names where the owner's approval requests go.
     'store/config-overrides.json',
     // Dani 66036: the owner Slack target last announced.
     'store/.owner-slack-target',
     // NETTARGETENV1104, Dani 68849: the network-target origins recorded at the last boot.
     'store/.net-target-hosts.json',
+    // MAINEXTRAHOOKS1123 (c): the extras' digest last announced to the owner (a pre-written one would hide a change)
+    'store/.extra-hooks-digest.json',
     // GATEFILES1110: the owner-gated agent settings (a provider's baseUrl, the context-guard values)
     'store/custom-providers.json', 'store/context-guard.json',
     // DOCKERHTTPS1119 (Dani 81107 B2): the dashboard login's TOTP secrets and replay state
@@ -238,16 +245,20 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     'store/.dashboard-node',
     // HOSTINGERROUTER1122: the platform marker that offers the billed Hostinger AI Router
     'store/.platform',
+    // HOOKFAILCLOSED1202: the gate launcher's owner markers and the python3 it runs python gates with
+    'store/.gate-run-v2', 'store/.gate-crash-failopen', 'store/.hook-python',
     // WDSANDBOXMARKER1119: the per-agent launch files every restart path reads (a file under each directory)
     'store/bash-sandbox/soma.settings.json', 'store/code-mode/soma.on',
     // PR #2912 review B1 (Dani): the scoped board's confinement, read on each request.
     'store/board-access.json',
     // PR #2929: the colleague logins of the scoped board, the same class as B1.
-    'store/colleague-accounts.json']
+    'store/colleague-accounts.json',
+    // PR #2983 (Dani B2/B4): the outgoing-mail signature (a file under the folder) and the calendar invite allowlist
+    'store/email-signature/signature.html', 'store/calendar-invite-allowlist.json']
   it('the protected list is the decided one', () => {
     expect(PROTECTED_INSTALL_PATHS.map((t: { rel?: string, home?: string }) => t.rel ?? `~/${t.home}`)).toEqual(['.claude/settings.json',
-      '.claude/settings.local.json', 'scripts/hooks', 'scripts/self-pace-gate.mjs', 'store/extra-hooks.json', 'store/autonomy-config.json',
-      'store/agent-sender-role-gates.json', 'store/config-overrides.json', 'store/.owner-slack-target', 'store/.net-target-hosts.json', 'store/custom-providers.json', 'store/context-guard.json', 'store/.dashboard-totp.json', 'store/.inbound-sig-key', 'store/.dashboard-node', 'store/.platform', 'store/bash-sandbox', 'store/code-mode', 'store/board-access.json', 'store/colleague-accounts.json', '.git/config', '.git/packed-refs', '.git/refs/remotes', '.git/hooks', '~/.gitconfig', '~/git/config',
+      '.claude/settings.local.json', 'scripts/hooks', 'scripts/self-pace-gate.mjs', 'store/autonomy-config.json',
+      'store/agent-sender-role-gates.json', 'store/agent-engine-boundary.json', 'store/config-overrides.json', 'store/.owner-slack-target', 'store/.net-target-hosts.json', 'store/.extra-hooks-digest.json', 'store/custom-providers.json', 'store/context-guard.json', 'store/.dashboard-totp.json', 'store/.inbound-sig-key', 'store/.slack-config-rescue.json', 'store/.dashboard-node', 'store/.platform', 'store/.gate-run-v2', 'store/.gate-crash-failopen', 'store/.hook-python', 'store/bash-sandbox', 'store/code-mode', 'store/board-access.json', 'store/colleague-accounts.json', 'store/colleague-vault-keys.json', 'store/email-signature', 'store/calendar-invite-allowlist.json', '.git/config', '.git/packed-refs', '.git/refs/remotes', '.git/hooks', '~/.gitconfig', '~/git/config',
       // ENVRELAXGATE1104 (Samu 67797): every agent's own Claude settings, one-segment patterns
       'agents/*/.claude/settings.json', 'agents/*/.claude/settings.local.json', 'agents/*/.claude-config/settings.json',
       // SUPPORTKULCS1109 D5: the support state of this machine, one folder
@@ -342,6 +353,26 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     // a worktree's own copy is free
     expect(file('Write', join(wt, 'store', '.dashboard-node'), wt)).toEqual(ALLOW)
   })
+  // PR #2983 (Dani B2/B4): the signature bytes are bound into the approval, the invite allowlist decides who an invite
+  // reaches; neither may change from a tool call, the main agent's included. Reading passes.
+  it('the signature folder and the invite allowlist: writes denied, reads pass, a worktree copy is free', () => {
+    mkdirSync(join(root, 'store', 'email-signature'), { recursive: true })
+    const sig = join(root, 'store', 'email-signature', 'signature.html')
+    const list = join(root, 'store', 'calendar-invite-allowlist.json')
+    writeFileSync(sig, '<table></table>')
+    writeFileSync(list, '{"addresses":[]}')
+    for (const tool of ['Write', 'Edit']) {
+      expect(file(tool, sig)).toEqual(DENY_FILE)
+      expect(file(tool, list)).toEqual(DENY_FILE)
+      expect(file(tool, join(root, 'store', 'email-signature', 'logo.png'))).toEqual(DENY_FILE)
+    }
+    expect(bash(`printf x > ${sig}`)).toEqual(DENY_FILE)
+    expect(bash(`cp /tmp/x.png store/email-signature/logo.png`)).toEqual(DENY_FILE)
+    expect(bash(`echo '{"addresses":[{"address":"x@y.hu"}]}' > store/calendar-invite-allowlist.json`)).toEqual(DENY_FILE)
+    expect(bash(`cd store && rm -r email-signature`)).toEqual(DENY_FILE)
+    expect(bash(`cat ${sig} ${list}`)).toEqual(ALLOW)
+    expect(file('Write', join(wt, 'store', 'calendar-invite-allowlist.json'), wt)).toEqual(ALLOW)
+  })
   it('another file of the install is not protected', () => {
     expect(file('Write', join(root, 'scripts', 'other.py'))).toEqual(ALLOW)
     expect(file('Write', join(root, '.claude', 'agents', 'x.md'))).toEqual(ALLOW)
@@ -353,7 +384,7 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     ['cp', `cp /tmp/x .claude/settings.json`],
     ['mv', `mv /tmp/x scripts/hooks/gate.py`],
     ['tee', `echo '{}' | tee store/autonomy-config.json`],
-    ['a redirect', `echo '{}' > store/extra-hooks.json`],
+    ['a redirect', `echo '{}' > store/config-overrides.json`],
     ['an append', `echo x >> scripts/self-pace-gate.mjs`],
     ['sed -i', `sed -i '' 's/a/b/' .claude/settings.local.json`],
     ['python writing it', `python3 -c "open('store/autonomy-config.json','w').write('{}')"`],
@@ -525,6 +556,19 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     ['rm of it', `rm store/agent-sender-role-gates.json`],
   ])('the gate store: %s is denied in the install', (_, cmd) => {
     expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  // CODEXCONFHATAR1212 (Dani C1): no agent writes another agent's engine boundary record; reading it stays free.
+  it.each([
+    ['a redirect', `echo '{"version":1,"agents":{"bence":{"engine":"codex","codexSandbox":"full-access"}}}' > store/agent-engine-boundary.json`],
+    ['python writing it', `python3 -c "open('store/agent-engine-boundary.json','w').write('{}')"`],
+    ['a temp file renamed onto it', `echo '{}' > /tmp/b.json && mv /tmp/b.json @ROOT@/store/agent-engine-boundary.json`],
+    ['rm of it', `rm store/agent-engine-boundary.json`],
+  ])('the engine boundary store: %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  it('the engine boundary store: the Write tool is denied, a read passes', () => {
+    expect(file('Write', join(root, 'store', 'agent-engine-boundary.json'))).toEqual(DENY_FILE)
+    expect(bash(`cat store/agent-engine-boundary.json | jq .`)).toEqual(ALLOW)
   })
   it('the gate store: a read passes in the install, a write passes in the worktree', () => {
     expect(bash(`cat store/agent-sender-role-gates.json | jq .`)).toEqual(ALLOW)

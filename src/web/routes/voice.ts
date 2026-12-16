@@ -24,6 +24,8 @@ import { KNOWN_VOICE_MODELS, AGENTS_BASE_DIR, readAgentVoiceConfig, isKnownAgent
 import { getLastInboundModality, setLastInboundModality } from '../voice-modality.js'
 import { buildTtsDirective, resolveAgentChannelStateDir, inboundIsAudio, parseTtsRequest } from '../voice-directive.js'
 import { PROJECT_ROOT, MAIN_AGENT_ID, RESERVED_AGENT_IDS } from '../../config.js'
+import { buildVoiceStyleFilter, readVoiceSampleRate } from '../voice-style.js'
+import { clearTelegramProgressForChat } from '../telegram-progress-pending.js'
 import type { RouteContext } from './types.js'
 
 const VOICE_DIR = join(homedir(), '.local', 'share', 'atlas-whisper')
@@ -103,6 +105,21 @@ function voiceOnnxPath(model: string): string | null {
   if (!KNOWN_VOICE_MODELS.has(model)) return null
   const p = join(VOICE_DIR, 'voices', `${model}.onnx`)
   return existsSync(p) ? p : null
+}
+
+/**
+ * ffmpeg filter chain for the agent's configured pitch/speed, or null when the
+ * config is neutral. The sample rate comes from the model's .onnx.json.
+ */
+export function ttsStyleFilter(agentId: string, onnxPath: string): string | null {
+  const cfg = readAgentVoiceConfig(agentId)
+  try {
+    return buildVoiceStyleFilter(cfg.pitchSemitones ?? 0, cfg.speed ?? 1, readVoiceSampleRate(onnxPath))
+  } catch (err) {
+    // readAgentVoiceConfig already validates; a throw here means a bug, not bad input. Speak unstyled.
+    logger.warn({ err, agentId }, '/api/voice/tts: voice style ignored')
+    return null
+  }
 }
 
 function isVoiceInstalled(): boolean {
@@ -334,7 +351,9 @@ async function runSttWhisper(fileId: string, stateDir: string, deadline: number)
     const unit = `marveen-stt-${process.pid}-${++_sttUnitSeq}`
     // NOTE on environment: a transient unit starts from the user manager's
     // environment, NOT the dashboard's. The variables _vtools.py reads on the
-    // transcribe path (MARVEEN_WHISPER_MODEL) and the proxy variables for the
+    // transcribe path (MARVEEN_WHISPER_MODEL, MARVEEN_WHISPER_DEVICE,
+    // MARVEEN_WHISPER_COMPUTE_TYPE; _vtools.py checks the last two against a
+    // closed list) and the proxy variables for the
     // Telegram download are forwarded by NAME with --setenv=NAME: systemd-run
     // copies the value from its own environment (it is our child), so the
     // value never reaches argv (a proxy URL can hold a password, and argv is
@@ -363,7 +382,7 @@ async function runSttWhisper(fileId: string, stateDir: string, deadline: number)
       // Unit-side time limit: a unit outlives a dashboard restart by at most ~10 s beyond the budget.
       '-p', `RuntimeMaxSec=${Math.ceil(budgetMs / 1000) + 10}`,
     ]
-    for (const name of ['MARVEEN_WHISPER_MODEL', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy']) {
+    for (const name of ['MARVEEN_WHISPER_MODEL', 'MARVEEN_WHISPER_DEVICE', 'MARVEEN_WHISPER_COMPUTE_TYPE', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy']) {
       if (process.env[name] !== undefined) unitArgs.push(`--setenv=${name}`)
     }
     unitArgs.push(`--unit=${unit}`, VENV_PY, VTOOLS_PY, 'transcribe', fileId, stateDir)
@@ -577,12 +596,15 @@ export async function tryHandleVoice(ctx: RouteContext): Promise<boolean> {
       return true
     }
 
+    // Per-agent voice style (pitch/tempo), only when the caller names the agent (?agent=, the directive's shape).
+    // The legacy state_dir shape carries no agent id and stays unstyled.
+    const styleAf = agentId ? ttsStyleFilter(agentId, onnxPath) : null
     const result = await runProc(
       VENV_PY,
       [VTOOLS_PY, 'speak', onnxPath, stateDir, chatId, text],
       // The installed toolkit lives outside the install tree; tell it which
       // install it serves so it can find the conversation ledger.
-      { timeoutMs: 90_000, env: { ...process.env, MARVEEN_INSTALL_DIR: PROJECT_ROOT } },
+      { timeoutMs: 90_000, env: { ...process.env, MARVEEN_INSTALL_DIR: PROJECT_ROOT, ...(styleAf ? { MARVEEN_VOICE_STYLE_AF: styleAf } : {}) } },
     )
     if (result.code !== 0) {
       logger.warn({ voiceModel, chatId, stderr: result.stderr }, '/api/voice/tts: piper/sendVoice failed')
@@ -592,8 +614,14 @@ export async function tryHandleVoice(ctx: RouteContext): Promise<boolean> {
     // _vtools.py prints "ok=True id=12345" or "ok=False id=None"
     const okMatch = result.stdout.match(/ok=(\w+)/)
     const idMatch = result.stdout.match(/id=(\d+)/)
+    const sent = okMatch?.[1]?.toLowerCase() === 'true'
+    // VOICETTSPLACEHOLDER1207: the voice went out, so the chat's pending progress placeholder is answered. Before the
+    // reply, so the caller's turn cannot end (and its Stop hook ask for a text answer) while the entry is still there:
+    // the lists are trimmed inside this call, synchronously. The message deletes are not waited for, so a slow Bot API
+    // cannot push this answer past the helper's timeout after the voice already went out.
+    if (sent) void clearTelegramProgressForChat(stateDir, chatId)
     json(res, {
-      ok: okMatch?.[1]?.toLowerCase() === 'true',
+      ok: sent,
       message_id: idMatch ? parseInt(idMatch[1], 10) : null,
     })
     return true

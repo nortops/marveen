@@ -55,10 +55,12 @@ DEFAULT_NON_DISABLEABLE = frozenset({
     "second-reviewer-gate",
     # egress, provenance, credentials, destructive commands
     "egress-gate",
+    "woo-webhook-egress-gate",  # a shop webhook is a standing export of customer data
     "provenance-gate",
     "digest-provenance-gate",
     "credential-gate",
     "destructive-gate",
+    "npm-symlink-gate",         # no package install through a symlinked node_modules (NPMSYMLINK1020)
     "shell-rescan-guard",       # a Bash command whose own text the shell would re-scan
     "secret-gate",
     "sender-role-gate",
