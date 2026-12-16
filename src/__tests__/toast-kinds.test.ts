@@ -219,26 +219,25 @@ const TOASTS: Toast[] = (() => {
 })()
 
 describe('the catch toasts', () => {
-  // The one catch toast that is not an error: the invite was created, only copying its link to the clipboard failed,
-  // and the toast says the invite is there.
-  const NOT_ERRORS = ['channel.toast.invite_created']
   const inCatch = TOASTS.filter(c => c.caught)
 
   it('the catch toasts were found', () => {
     expect(inCatch.length).toBeGreaterThanOrEqual(120)
   })
 
+  // No exception any more: the one neutral catch toast (an invite created, only copying its link failed) moved out of
+  // the catch when copying went through copyTextToClipboard (INVITELINKLIST1201); it is pinned just below.
   it('every toast in a catch clause is an error toast', () => {
-    const missed = inCatch.filter(c => c.kind !== 'error' && !NOT_ERRORS.some(k => c.text.includes(`'${k}'`)))
+    const missed = inCatch.filter(c => c.kind !== 'error')
     expect(missed.map(c => `${c.line}: ${c.text}`)).toEqual([])
   })
 
-  it('the exception is still a catch toast, and still neutral', () => {
-    for (const k of NOT_ERRORS) {
-      const hits = inCatch.filter(c => c.text.includes(`'${k}'`))
-      expect(hits.length).toBe(1)
-      expect(hits[0].kind).toBeNull()
-    }
+  // The invite was created, only the copy of its link failed, and the toast says the invite is there: neutral, not a
+  // failure. It is the else of the copy, outside any catch, so the check above can stay without exceptions.
+  it('an invite created whose link could not be copied stays neutral, and is the else of the copy', () => {
+    const hits = TOASTS.filter(c => c.msg.includes("'channel.toast.invite_created'"))
+    expect(hits.map(c => [c.kind, c.caught])).toEqual([[null, false]])
+    expect(APP).toMatch(/if \(await copyTextToClipboard\(data\.deepLink\)\) showToast\(t\('channel\.toast\.invite_copied'\), 'success'\)\s*else showToast\(t\('channel\.toast\.invite_created'\)\)/)
   })
 
   it('a duration the catch toast had is kept next to the kind', () => {
@@ -361,14 +360,51 @@ describe('the successes: the step is done', () => {
   ]
   const withKey = (k: string) => TOASTS.filter(c => c.msg.includes(`'${k}'`))
 
-  it('the plain successes are green', () => {
-    expect(TOASTS.filter(c => c.kind === 'success').length).toBeGreaterThanOrEqual(100)
-    for (const k of ['kanban.toast.card_created', 'agents.toast.deleted', 'common.toast.copied', 'tasks.toast.updated',
-      'vault.weblogin.toast.deleted', 'settings.toast.saved', 'updates.toast.success', 'notes.toast.added']) {
+  // Szabolcs (review of #3091): a floor of 100 green calls let up to four plain successes lose their kind unseen. Every
+  // key a plain success says is listed instead, so a lost 'success' fails here, while a new success call breaks nothing.
+  const SUCCESS_KEYS = [
+    'agentCatalog.connect.done', 'agents.auth.toast_success', 'agents.claude_md_saved', 'agents.export.done',
+    'agents.export.done_secrets', 'agents.export_all.done', 'agents.export_all.done_secrets', 'agents.mcp_json_saved',
+    'agents.model.toast_active', 'agents.model.toast_restarted', 'agents.soul_md_saved',
+    'agents.toast.auth_mode_saved', 'agents.toast.auto_restart_saved', 'agents.toast.avatar_updated',
+    'agents.toast.avatar_uploaded', 'agents.toast.code_mode_off', 'agents.toast.code_mode_on',
+    'agents.toast.ctx_guard_saved', 'agents.toast.deleted', 'agents.toast.host_oauth_restart',
+    'agents.toast.idle_flush_saved', 'agents.toast.marveen_restarted', 'agents.toast.memory_isolation_off',
+    'agents.toast.memory_isolation_on', 'agents.toast.plan_saved', 'agents.toast.started', 'agents.toast.stopped',
+    'agents.voice.saved', 'agents.wizard.created', 'bgTasks.toast.started', 'bgTasks.toast.stopped',
+    'channel.toast.approved', 'channel.toast.disconnected', 'channel.toast.invite_copied',
+    'channel.toast.invite_revoked', 'channel.toast.pairing_approved', 'channel.toast.reconnect_ok', 'common.saved',
+    'common.toast.copied', 'common.toast.removed', 'connectors.toast.added', 'connectors.toast.assignment_updated',
+    'connectors.toast.created', 'connectors.toast.deleted', 'connectors.toast.installed',
+    'connectors.toast.mcp_refreshed', 'connectors.toast.removed', 'federation.toast.applied',
+    'federation.toast.disabled', 'federation.toast.enabled', 'federation.toast.peer_added',
+    'federation.toast.peer_deleted', 'federation.toast.peer_saved', 'federation.toast.removed',
+    'federation.toast.rotated', 'federation.toast.share_cap_off', 'federation.toast.share_cap_on',
+    'federation.toast.token_copied', 'fleet.export.success', 'fleet_freeze.toast.frozen',
+    'fleet_freeze.toast.unfrozen', 'ideas.detail.attach.uploaded', 'ideas.toast.score_saved',
+    'kanban.breakdown.created_count', 'kanban.breakdown.promoted', 'kanban.toast.assignee_updated',
+    'kanban.toast.card_archived', 'kanban.toast.card_created', 'kanban.toast.card_deleted',
+    'kanban.toast.card_updated', 'kanban.toast.status_updated', 'kanban.toast.subtask_created',
+    'kanban.toast.subtask_deleted', 'memories.stale.moved', 'memories.toast.created', 'memories.toast.deleted',
+    'memories.toast.imported', 'memories.toast.updated', 'memories.toast.vector_count', 'notes.toast.added',
+    'notes.toast.deleted', 'settings.claude_plans.login.copied', 'settings.claude_plans.switch_done',
+    'skills.pending.approved', 'skills.toast.deleted', 'skills.toast.saved', 'tasks.expand.done',
+    'tasks.toast.created', 'tasks.toast.deleted', 'tasks.toast.run_started', 'tasks.toast.toggled_paused',
+    'tasks.toast.toggled_resumed', 'tasks.toast.updated', 'team.drop.saved', 'terminal.input_disabled',
+    'terminal.input_enabled', 'updates.toast.success', 'vault.scan.imported', 'vault.ssh.toast.server_added',
+    'vault.ssh.toast.server_updated', 'vault.sync.updated', 'vault.toast.label_updated', 'vault.toast.updated_synced',
+    'vault.weblogin.toast.added', 'vault.weblogin.toast.deleted', 'vault.weblogin.toast.unlocked',
+    'vault.weblogin.toast.updated',
+  ]
+
+  it('every plain success is listed by its key, and each call that says it is green', () => {
+    const bad: string[] = []
+    for (const k of SUCCESS_KEYS) {
       const hits = withKey(k)
-      expect(hits.length, k).toBeGreaterThanOrEqual(1)
-      expect(hits.every(c => c.text.includes("'success'")), k).toBe(true)
+      if (!hits.length) bad.push(`${k}: not found`)
+      for (const c of hits) if (c.kind !== 'success') bad.push(`${c.line}: ${c.text}`)
     }
+    expect(bad).toEqual([])
   })
 
   it('a key that says it is done is green wherever it is said, a new one too', () => {
@@ -390,7 +426,33 @@ describe('the successes: the step is done', () => {
       "t('team.save_ok'), warningMsg ? 'warn' : 'success')",
       "'approvals.toast.rejected'), decision === 'approved' ? 'success' : undefined)",
       "{ label: data.label || data.id }), data.verified ? 'success' : 'warn')",
+      // Szabolcs (review of #3091): saved, but a restart is still needed to take effect, is amber, like
+      // agents.main_auth.saved_not_restarted above.
+      "t('agents.toast.profile_saved'), body.requiresRestart ? 'warn' : 'success')",
+      "t('settings.toast.saved'), needsRestart ? 'warn' : 'success')",
+      "t('settings.toast.reset_restart_suffix') : base, result.requiresRestart ? 'warn' : 'success')",
+      "t('settings.toast.reset_restart_suffix') : base, needsRestart ? 'warn' : 'success')",
+      "showToast(msg, all ? 'success' : 'warn')",
     ]) expect(APP, piece).toContain(piece)
+  })
+
+  it('the model-change cards count only the cards the server took, and none created is red', () => {
+    const i = APP.indexOf("t('agents.model.creating_cards')")
+    const body = APP.slice(i, APP.indexOf("createBtn.textContent = msg", i))
+    expect(body).toContain('if (res.ok) created++')
+    expect(body).not.toMatch(/\}\)\s*\n\s*created\+\+/)
+    expect(body).toContain("showToast(t('agents.model.cards_failed'), 'error')")
+    expect(body).toContain("t('agents.model.cards_partial', { n: created, total: changes.length })")
+    // Geri (review of #3150): the red text alone was pinned, not the condition that reaches it, so `if (false) {`
+    // stayed green and zero cards fell through to an amber "0 / 2" with the button left disabled. The whole
+    // branch is pinned now: zero created, the red toast, the button usable again with its label, and no fall-through.
+    expect(body).toMatch(new RegExp([
+      String.raw`if \(created === 0\) \{\s*(?://[^\n]*\s*)?`,
+      String.raw`showToast\(t\('agents\.model\.cards_failed'\), 'error'\)\s*`,
+      String.raw`createBtn\.disabled = false\s*`,
+      String.raw`createBtn\.textContent = t\('agents\.model\.create_cards_btn'\)\s*`,
+      String.raw`return\s*\}`,
+    ].join('')))
   })
 
   it('a Teams secret that needs care makes the working connection amber', () => {

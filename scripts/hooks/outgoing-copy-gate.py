@@ -35,6 +35,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 # --- what counts as an email send -------------------------------------------
 # KAPUHATOKOR822 (2026-08-22, NEGY hamis pozitiv egy delutanon, HAROM
@@ -93,6 +94,58 @@ _SENDER_PROG = re.compile(r"^(sendmail|msmtp|swaks)$", re.I)
 _MAIL_PROG = re.compile(r"^(mail|mailx|s-nail)$", re.I)
 _MAIL_SEND_OPT = re.compile(r"^-[A-Za-z]*[sbcrtaAq]")
 _CURL_SMTP = re.compile(r"^(?:smtps?://|--mail-(?:rcpt|from)(?:=|$))", re.I)
+
+
+# KNOWNLIMITS1127 (card 2104b499, Revizor 5865, 5892, 5927): mail clients that passed in plain form. mutt / neomutt with a recipient word or a
+# composing option sends or opens the composer (reading a mailbox, -f, and the info options do not); himalaya with
+# a `send` word (message send, template send); the Google Workspace CLIs gws / gog with a `send` or `+send` word; and
+# osascript whose script text names the Mail application (`application`, `app`, JavaScript `Application(...)`) with
+# `send`, its -e text or, with no -e, the line's text (a heredoc or file script). Twin: muaHeadSends.
+_MUA_PROG = re.compile(r"^(mutt|neomutt)$", re.I)
+# Revizor 5939 P1, 5972 P1 and M-a, Marveen 5934 / 5941 / 5982: no send ONLY for exactly `mutt -f <mailbox>`, the mailbox
+# one literal word (no quote, variable, backtick, brace or glob), and only when the whole command text has no pipe, no
+# `<` of any kind (redirect, here-string, heredoc, process substitution), no xargs / exec / env / command word, no
+# parenthesis and no brace. Every other mutt call is a send: bare `mutt`, -v, -V, -h, -Q, -F, -finbox, -f "$F" too.
+_MUA_INPUT = re.compile(r"""[|<(){}'"`#]|\b(?:xargs|exec|env|command)\b""", re.I)   # a quote too: the words come dequoted; # (Revizor 5994 J2)
+_MUA_PLAIN = re.compile(r"[^\s$`(){}\[\]*?;&|<>\\'\"]+")
+# Marveen 6012 (Revizor 5994 M1, M2): every mutt / neomutt word in a reading must be a whole `mutt -f <mailbox>` command
+# at a command start; see _mua_first_word_ok. Twin: MUA_WORD, MUA_FIRST_TAIL.
+_MUA_WORD = re.compile(r"(?:neo)?mutt", re.I)
+_MUA_FIRST_TAIL = re.compile(r"mutt[ \t]+-f[ \t]+(?!-)[^\s$`(){}\[\]*?;&|<>\\'\"#]+[ \t]*(?:$|;|\n|&&|\|\|)")
+
+
+def _mua_first_word_ok(texts) -> bool:
+    for s in texts:
+        for m in _MUA_WORD.finditer(s):
+            before = s[:m.start()].rstrip(" \t")
+            if not (before == "" or before.endswith((";", "\n", "&&", "||"))):
+                return False
+            if not _MUA_FIRST_TAIL.match(s, m.start()):
+                return False
+    return True
+_OSA_WORDS = re.compile(r"\bMail\b[\s\S]*\bsend\b|\bsend\b[\s\S]*\bMail\b", re.I)
+# the same as a mark on a reading whose quotes may be gone (KNOWNLIMITS1127, F26): osascript ... application Mail ... send
+_OSA_BARE = re.compile(r"\bosascript\b(?=[\s\S]*\bMail\b)(?=[\s\S]*\bsend\b)", re.I)
+
+
+def _mua_head_sends(prog: str, rest) -> bool:
+    p = prog.lower()
+    if _MUA_PROG.match(p):
+        # the words must be exactly `-f <literal mailbox>`; anything else, or a command text that could feed it, is a send
+        if len(rest) != 2 or rest[0] != "-f" or not _MUA_PLAIN.fullmatch(rest[1]) or rest[1].startswith("-"):
+            return True
+        if not _mua_first_word_ok(_LINE_CTX[1]):   # Marveen 6012: mutt must be the command's first word
+            return True
+        return any(_MUA_INPUT.search(s) for s in _LINE_CTX[1])
+    if p == "himalaya":
+        return "send" in rest
+    if p in ("gws", "gog"):
+        return any(w in ("send", "+send") for w in rest)
+    if p == "osascript":
+        # Marveen 5931 / 5934, the audit direction: with any -l language, -e text, stdin or heredoc script, `Mail` and
+        # `send` anywhere in the script text (the line's own text, heredoc bodies included) make it a send
+        return any(_OSA_WORDS.search(s) for s in [" ".join(rest)] + list(_LINE_CTX[1]))
+    return False
 
 
 def _mail_prog_sends(rest) -> bool:
@@ -615,7 +668,7 @@ _WRAPPERS = {
     "nice": ("n", ("adjustment",), 0),
     "exec": ("a", (), 0),
     "command": ("", (), 0),
-    "xargs": ("ILnPsdEa", ("arg-file", "delimiter", "eof", "replace", "max-lines", "max-args",
+    "xargs": ("ILJnPsdEa", ("arg-file", "delimiter", "eof", "max-lines", "max-args",
                            "max-procs", "max-chars", "process-slot-var"), 0),
     "timeout": ("sk", ("signal", "kill-after"), 1),
     # setsid: for future use and symmetry. NOT measured local traffic: the hits the
@@ -786,7 +839,94 @@ def _command_heads(toks, _d: int = 0):
     heads = []
     for s in starts:
         heads += _command_heads(toks[s + positionals:], _d + 1)
-    return heads
+    return _xargs_heads(toks, heads) if w == "xargs" else heads   # EVALXARGSMAIL1126
+
+
+# EVALXARGSMAIL1126: xargs appends the words it reads to its command template (or puts them where the -I / -J / -i /
+# --replace string stands). The template is judged as written (as on develop), and in addition: an HTTP client
+# template with one undecidable word ($XARGS_ARG) appended, which the inline mail API rule decides like any variable
+# URL (a mail-only API host elsewhere on the line, or a provider send path, makes it a send); and any template with the
+# replace string replaced by that word (an inner `sh -c '... {}'` string too). These only ADD heads: a replace string
+# that is a piece of the template (-I -d) cannot hide the template's own send.
+_XARGS_ARG = "$XARGS_ARG"
+
+
+# EVALXARGSMAIL1126: past the depth bound of 3 an eval line or a shell -c program is out of sight. It counts as a send
+# when its text carries a send marker: a mail-only API host, a Microsoft Graph host, or a sender literal. The same
+# pattern in both twins (DEPTH_SEND_MARK).
+_DEPTH_SEND_MARK = []   # compiled on first use: _MAIL_MARKER is defined further down
+
+
+def _depth_send_mark():
+    if not _DEPTH_SEND_MARK:
+        _DEPTH_SEND_MARK.append(re.compile(
+            _MAIL_MARKER.pattern + r"|\bsend\.py\b|\bsendmail\b|\bmsmtp\b|\bswaks\b|\bsmtplib\b|\bsmtps?://", re.I))
+    return _DEPTH_SEND_MARK[0]
+
+
+def _deeper_sends(text: str, depth: int) -> bool:
+    if depth >= 3:
+        return bool(_depth_send_mark().search(text))
+    # ANSICQUOTE1127: shlex keeps the backslash of \$ and \` inside double quotes, bash and the JS tokenizer drop it, so
+    # in `bash -c "echo \$'a\\'b'<newline>P"` this twin read the program as `echo \$'a\'b'...` (a plain quote that swallows
+    # the newline). The program is judged as given and with those two escapes undone; a send when either reading sends.
+    return _program_sends(text, depth + 1)
+
+
+_DQ_KEPT_ESCAPE = re.compile(r"\\([$`])")
+
+
+def _program_sends(text: str, depth: int = 0) -> bool:
+    """ANSICQUOTE1127: is_send_invocation on a program text taken from a shell word (a -c or eval program, a printed or
+    here-string program for a shell), judged as given and with the \\$ and \\` escapes shlex keeps in double quotes undone."""
+    return any(is_send_invocation(t, _depth=depth) for t in dict.fromkeys((text, _DQ_KEPT_ESCAPE.sub(r"\1", text))))
+
+
+def _xargs_replace_string(toks):
+    """the replace string of an xargs call (-I X, -IX, -J X, -i[X], --replace[=X]), or None. The value of another
+    value-taking option (-n 1, -d '\\n', --max-args 1) is stepped over."""
+    skip = False
+    for i, t in enumerate(toks[1:], 1):
+        if skip:
+            skip = False
+            continue
+        if t == "--":
+            break
+        if t in ("-I", "-J") and i + 1 < len(toks):
+            return toks[i + 1]
+        if t.startswith(("-I", "-J")) and len(t) > 2:
+            return t[2:]
+        if t == "-i" or t == "--replace":
+            return "{}"
+        if t.startswith("-i") and len(t) > 2:
+            return t[2:]
+        if t.startswith("--replace="):
+            return t[len("--replace="):] or "{}"
+        if not t.startswith("-"):
+            break
+        if (len(t) == 2 and t[1] in _XARGS_VALUE_SHORT) or t[2:] in _XARGS_VALUE_LONG:
+            skip = True
+    return None
+
+
+_XARGS_VALUE_SHORT = "adELnPsRS"   # GNU and BSD xargs short options that take a separate value (I / J handled above)
+_XARGS_VALUE_LONG = ("arg-file", "delimiter", "max-lines", "max-args", "max-procs", "max-chars", "process-slot-var")
+
+
+def _xargs_heads(toks, heads):
+    repl = _xargs_replace_string(toks)
+    out = []
+    for h in heads:
+        out.append(h)
+        if not h:
+            continue
+        if _HTTP_CLIENT.match(_basename(h[0])):
+            out.append(h + [_XARGS_ARG])
+        if repl:
+            hr = [h[0]] + [w.replace(repl, _XARGS_ARG) for w in h[1:]]
+            if hr != h:
+                out.append(hr)
+    return out
 
 
 # Bence 69517: GNU env reads a long option by any unique prefix (getopt_long): `--c=DIR` is --chdir, `--spl=` is
@@ -1084,33 +1224,92 @@ def _undecidable_recipient_sends(rest) -> bool:
     return any(_recipient_flag(t) for t in rest) and not _fleet_to_exempt(rest)
 
 
-def _python_script_operand(rest):
-    """(script, stdin, stdin_redirect) for an interpreter's argument list."""
-    stdin_redirect = False
+# EMAILGATEOPT1207: python's own options, read letter by letter as the interpreter reads them (the JS twin's pythonArgs).
+# A value letter (W, X) takes the rest of its word or the next word, also at the end of a cluster (`-bW ignore`); -c and
+# -m end the options the same way (`-Ic CODE`, `-um MOD`). An option this table does not know hides where the script
+# is: undecidable (a send on both gates).
+_PY_NOVALUE_LETTERS = set("bBdEhiIOPqRsSuvVx?")
+_PY_VALUE_LETTERS = {"W", "X"}
+_PY_LONG_NOVALUE = {"--help", "--version", "--help-env", "--help-xoptions", "--help-all"}
+_PY_LONG_VALUE = {"--check-hash-based-pycs"}
+
+
+def _py_option_imports(letter, val):
+    """A module python imports before the script: a -W warning category (`-W error::mod.Warn`), -X presite=mod."""
+    if letter == "W":
+        parts = val.split(":")
+        category = parts[2] if len(parts) > 2 else ""
+        dot = category.rfind(".")
+        return [category[:dot]] if dot > 0 else []
+    m = re.match(r"^presite=(.+)$", val, re.S)
+    return [m.group(1)] if m else []
+
+
+def _python_args(rest):
+    out = {"script": None, "stdin": False, "stdin_redirect": False, "code": None, "module": None, "imports": [],
+           "undecidable": False}
     i = 0
     while i < len(rest):
         t = rest[i]
-        if t == "--":
-            return (rest[i + 1] if i + 1 < len(rest) else None), False, stdin_redirect
-        if t == "-":
-            return None, True, stdin_redirect
-        if re.match(r"^-[cm]", t):  # code string / module: judged elsewhere
-            return None, False, stdin_redirect
-        if t in _PY_OPT_WITH_ARG:
-            i += 2
-            continue
         if t.startswith("<"):
-            stdin_redirect = True
+            out["stdin_redirect"] = True
             i += 2 if t == "<" else 1
             continue
         if re.match(r"^[0-9]*>", t):   # ASCII digits only, as the JS twin (and bash: a file descriptor is ASCII)
             i += 2 if re.match(r"^[0-9]*>>?$", t) else 1
             continue
+        if t == "--":
+            out["script"] = rest[i + 1] if i + 1 < len(rest) else None
+            return out
+        if t == "-":
+            out["stdin"] = True
+            return out
+        if t.startswith("--"):
+            eq = t.find("=")
+            name = t[:eq] if eq > 0 else t
+            if name in _PY_LONG_NOVALUE and eq < 0:
+                i += 1
+                continue
+            if name in _PY_LONG_VALUE:
+                i += 1 if eq > 0 else 2
+                continue
+            out["undecidable"] = True
+            return out
         if t.startswith("-") and len(t) > 1:
-            i += 1
+            nxt = i + 1
+            for x in range(1, len(t)):
+                ch = t[x]
+                if ch in _PY_NOVALUE_LETTERS:
+                    continue
+                if ch in ("c", "m") or ch in _PY_VALUE_LETTERS:
+                    if x < len(t) - 1:
+                        val = t[x + 1:]
+                    else:
+                        val = rest[i + 1] if i + 1 < len(rest) else None
+                        nxt = i + 2
+                    if ch == "c":
+                        out["code"] = val
+                        return out
+                    if ch == "m":
+                        out["module"] = val
+                        return out
+                    if val is not None:
+                        out["imports"] += _py_option_imports(ch, val)
+                    break
+                out["undecidable"] = True
+                return out
+            i = nxt
             continue
-        return t, False, stdin_redirect
-    return None, False, stdin_redirect
+        out["script"] = t
+        return out
+    return out
+
+
+def _python_script_operand(rest):
+    """(script, stdin, stdin_redirect) for an interpreter's argument list."""
+    a = _python_args(rest)
+    return a["script"], a["stdin"], a["stdin_redirect"]
+
 
 
 def flatten_substitutions(cmd: str) -> str:
@@ -1184,30 +1383,88 @@ def _python_head_sends(rest) -> bool:
     return False
 
 
+# Revizor 5972 I07: a redirection word before the program; an operator alone takes the next word as its target
+_LEAD_REDIR_OP = re.compile(r"^\d*(?:<<<|<<-?|<>|<&|>&|&>>?|>>|>\||[<>])$")
+_LEAD_REDIR_ATTACHED = re.compile(r"^\d*(?:<<<|<<-?|<>|<&|>&|&>>?|>>|>\||[<>])\S")
+
+
+def _strip_lead_redirects(toks):
+    i = 0
+    while i < len(toks):
+        if _LEAD_REDIR_OP.match(toks[i]):
+            i += 2
+        elif _LEAD_REDIR_ATTACHED.match(toks[i]):
+            i += 1
+        else:
+            break
+    return toks[i:]
+
+
 def _head_is_send(toks, depth: int) -> bool:
     if toks is None:  # the depth bound was hit on a wrapper: audit it
         return True
     if not toks:
         return False
+    lead = _strip_lead_redirects(toks)   # Revizor 5972 I07: an added reading, the original one below still decides too
+    if len(lead) < len(toks) and _head_is_send(lead, depth):
+        return True
     prog = _basename(toks[0])
     rest = toks[1:]
     if _SENDER_PROG.match(prog):
         return True
     if _MAIL_PROG.match(prog) and _mail_prog_sends(rest):
         return True
+    if _mua_head_sends(prog, rest):   # KNOWNLIMITS1127
+        return True
     # MAILGATEAPIB1027: curl speaks SMTP too (an smtp:// or smtps:// URL, --mail-rcpt, --mail-from)
     if _CURLISH.match(prog) and any(_CURL_SMTP.match(t) for t in rest):
         return True
+    # EVALXARGSMAIL1126: eval runs its words, joined with blanks, as a command line (`builtin eval` too). Past the
+    # depth bound the command is out of sight, so it counts as a send, as a wrapper at the bound does.
+    p, r = prog, rest
+    while p in ("builtin", "command") and r:
+        while r and r[0] in ("--", "-p"):
+            r = r[1:]
+        if not r:
+            break
+        p, r = _basename(r[0]), r[1:]
+    if p != prog and (_mua_head_sends(p, r) or (_MAIL_PROG.match(p) and _mail_prog_sends(r))):   # Revizor 5994 M2
+        return True
+    if p == "eval":
+        prog, rest = "eval", r
+    if prog == "eval":
+        words = rest[1:] if rest[:1] == ["--"] else rest
+        if words and _deeper_sends(" ".join(words), depth):
+            return True
     # burkolo hejj: a -c string-argumentum maga is parancs -- rekurzio
-    if _WRAPPER_SHELL.match(prog) and depth < 3:
+    if _WRAPPER_SHELL.match(prog):
         for i, t in enumerate(rest):
-            if t == "-c" and i + 1 < len(rest):
-                if is_send_invocation(rest[i + 1], _depth=depth + 1):
+            # EVALXARGSMAIL1126: -c in a cluster (bash -lc, sh -ec) takes the program as well
+            if (t == "-c" or _SHELL_C_FLAG.match(t)) and i + 1 < len(rest):
+                # past the bound the marker reads every word of the shell call, its arguments too
+                if _deeper_sends(" ".join(rest) if depth >= 3 else rest[i + 1], depth):
                     return True
     # interpreter kod-string: python -c / node -e / --eval, ami kuldest hiv
     if _PYTHON.match(prog) or _NODEISH.match(prog):
         for i, t in enumerate(rest):
             if t in ("-c", "-e", "--eval") and i + 1 < len(rest) and _code_string_sends(rest[i + 1], _lang_of(prog)):
+                return True
+        # EMAILGATEOPT1207: the code string as the interpreter reads it (`-Ic CODE`, `--eval=CODE`, `-p CODE`, `-pe CODE`)
+        if _PYTHON.match(prog):
+            code = _python_args(rest)["code"]
+            if code and _code_string_sends(code, "py"):
+                return True
+        else:
+            a = _runtime_args(prog, rest)
+            codes = list(a["code"]) + (_runtime_args(a["inner"][0], a["inner"][1], 1)["code"] if a["inner"] else [])
+            if any(_code_string_sends(c, "js") for c in codes):
+                return True
+    if _PKG_RUNNER.match(prog):
+        p = _pkg_runner_args(prog, rest)
+        if p["inner"]:
+            a = _runtime_args(p["inner"][0], p["inner"][1], 1)
+            codes = list(a["code"]) + (_runtime_args(a["inner"][0], a["inner"][1], 2)["code"] if a["inner"] else [])
+            if any(_code_string_sends(c, "js") for c in codes):
                 return True
     # send.py futtatasa (kozvetlenul, vagy python/runner utan) --to cimzettel
     candidates = [prog] + (
@@ -1267,6 +1524,12 @@ def _head_is_send(toks, depth: int) -> bool:
 # The Resend rule above keeps its own method verdict on its host for curl, wget and http. A URL the line only names in
 # a file (curl -K, wget -i) is read in by _url_file_words (MAILURLFILE1118). Mirrored in email-send-gate.mjs
 # (inlineMailApiSends); the `inline` cases of mail-api-send-cases.json bind the two twins.
+# CURLMAILAPI1118: the URL is read the way the client sends it. The host: %-escapes decoded (a %2E dot, a %3A443 port),
+# the IDN dot forms and a soft hyphen, NFKC (a circled or full-width letter); a regional SendGrid host is SendGrid; a
+# scheme followed by one, three or backslash separators. Graph's namespaced action (microsoft.graph.sendMail) is its
+# short name. Option values are per client (wget -H, httpie --json take none). A curl glob in the scheme, host or path that
+# expands onto a mail-only API host (or a Graph send path) is a send; an invalid glob or one past 64 URLs is judged as
+# written (stated limit). The `CURLMAILAPI1118` cases of send-invocation-cases.json bind the two twins.
 _HTTP_CLIENT = re.compile(r"^(?:curl|wget|https?|xhs?)$", re.I)
 # (provider, host pattern on the normalised host, path prefix a shared host needs, read pattern, send pattern)
 _SEG = r"(?:/[^/]+)"
@@ -1278,7 +1541,7 @@ _MAIL_API_HOSTS = (
      re.compile(r"^/gmail/v1/users/[^/]+" + _SEG + r"*$"),
      re.compile(r"/users/[^/]+/(?:messages|drafts)/send$|/batch/gmail(?:/v1)?$")),
     ("resend", re.compile(r"api\.resend\.com"), None, re.compile(r"^" + _SEG + r"+$"), re.compile(r"/emails(?:/batch)?$")),
-    ("sendgrid", re.compile(r"api\.sendgrid\.com"), None, re.compile(r"^/v3" + _SEG + r"*$"), re.compile(r"/v3/mail/send$")),
+    ("sendgrid", re.compile(r"api(?:\.[a-z0-9-]+)?\.sendgrid\.com"), None, re.compile(r"^/v3" + _SEG + r"*$"), re.compile(r"/v3/mail/send$")),
     ("mailgun", re.compile(r"(?:[a-z0-9-]+\.)*mailgun\.net"), None, re.compile(r"^/v[345]" + _SEG + r"*$"),
      re.compile(r"/v3/[^/]+/messages(?:\.mime)?$")),
     ("postmark", re.compile(r"api\.postmarkapp\.com"), None, re.compile(r"^" + _SEG + r"+$"),
@@ -1291,15 +1554,17 @@ _MAIL_API_HOSTS = (
      re.compile(r"/v3/smtp/email$")),
 )
 _GRAPH_HOST = re.compile(_GRAPH_HOSTS)
-_GRAPH_SEND_PATH = re.compile(r"/(?:me|users/[^/]+)/(?:sendMail|messages/[^/]+/(?:send|reply|replyAll|forward))$", re.I)
+_GRAPH_SEND_PATH = re.compile(r"/(?:me|users/[^/]+)/(?:microsoft\.graph\.)?(?:sendMail|messages/[^/]+/(?:microsoft\.graph\.)?"
+                              r"(?:send|reply|replyAll|forward))$", re.I)
 # the line carries a mail-only API host (Graph is not one)
 _MAIL_API_HOST = re.compile(r"gmail\.googleapis\.com|googleapis\.com(?::[0-9]+)?/(?:upload/|batch/)?gmail(?:/|\b)|api\.resend\.com"
-                            r"|api\.sendgrid\.com|mailgun\.net|api\.postmarkapp\.com|email(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com"
+                            r"|api\.(?:[a-z0-9-]+\.)?sendgrid\.com|mailgun\.net|api\.postmarkapp\.com|email(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com"
                             r"|api\.mailjet\.com|api\.(?:brevo|sendinblue)\.com", re.I)
-_URL_WORD = re.compile(r"^(?:([A-Za-z][A-Za-z0-9+.-]*)://)?([^/?#]*)([^?#]*)(.*)$", re.S)
-_URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|[$`]")
+_URL_WORD = re.compile(r"^(?:((?:[Hh][Tt][Tt][Pp][Ss]?(?=:[/\\]))|(?:[A-Za-z][A-Za-z0-9+.-]*(?=://))):[/\\]+)?"
+                       r"([^/?#]*)([^?#]*)(.*)$", re.S)
+_URL_START = re.compile(r"[Hh][Tt][Tt][Pp][Ss]?:[/\\]|[A-Za-z][A-Za-z0-9+.-]*://|[$`]")
 _HOST_HEADER = re.compile(r"^\s*host\s*:\s*(\S+)", re.I)
-_URL_VALUE_SHORT = frozenset("AbcCdDeEFHKmoOQrTuUwxXYyza")
+_URL_VALUE_SHORT = frozenset("AbcCdDeEFHKmoQrTuUwxXYyz")   # CURLMAILAPI1118: -O and -a take no value (man curl)
 _URL_VALUE_LONG = frozenset((
     "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "--form",
     "--form-string", "--upload-file", "--user", "--output", "--output-document", "--user-agent", "--referer",
@@ -1307,25 +1572,128 @@ _URL_VALUE_LONG = frozenset((
     "--method", "--oauth2-bearer", "--proxy", "--cacert", "--cert", "--key", "--post-data", "--post-file",
     "--body-data", "--body-file", "--auth", "--password", "--http-user", "--http-password"))
 _LINE_MAIL_HOST = [False]   # set per top-level is_send_invocation call from the WHOLE command line
+# CURLMAILAPI1118: options that take a value differ per client. wget -H (span hosts) and --proxy take none, httpie and xh
+# --json / --form take none: the shared curl list skipped the URL after them. An unknown flag takes no value here, so
+# the word after it stays a URL candidate (the fail-closed direction).
+_WGET_VALUE_SHORT = frozenset("oaeiBtOTwQPUlARDIXn")
+_WGET_VALUE_LONG = frozenset((
+    "--output-document", "--output-file", "--append-output", "--post-data", "--post-file", "--body-data", "--body-file",
+    "--input-file", "--directory-prefix", "--tries", "--timeout", "--wait", "--execute", "--base", "--header",
+    "--user-agent", "--method", "--referer", "--user", "--password", "--http-user", "--http-password", "--load-cookies",
+    "--save-cookies", "--ca-certificate", "--certificate", "--private-key"))
+_HTTPIE_VALUE_SHORT = frozenset("aAops")
+_HTTPIE_VALUE_LONG = frozenset((
+    "--auth", "--auth-type", "--output", "--print", "--pretty", "--style", "--session", "--session-read-only",
+    "--timeout", "--max-redirects", "--cert", "--cert-key", "--verify", "--proxy", "--format-options",
+    "--response-charset", "--response-mime", "--boundary", "--ssl", "--ciphers", "--default-scheme"))
 # MAILURLFILE1118: a mail marker for a URL file that cannot be read and for an unparseable command: a mail-only API host
 # or a Microsoft Graph host (of any cloud) anywhere in the text
 _MAIL_MARKER = re.compile(_MAIL_API_HOST.pattern + "|" + _GRAPH_HOSTS, re.I)
 _LINE_CTX = [None, []]   # MAILURLFILE1118: the cwd of the top-level is_send_invocation call and every text it judged
 
 
-def _option_value_word(prev: str) -> bool:
-    """the word after `prev` is that option's value (a header, a body, a user, an output file), not a URL"""
+def _option_value_word(prev: str, prog: str = "curl") -> bool:
+    """the word after `prev` is that option's value (a header, a body, a user, an output file), not a URL.
+    CURLMAILAPI1118: for wget, httpie and xh a word is a value only when BOTH the shared (curl) list and the client's own
+    list say so: the client's list only takes words back from the value side (wget -H, httpie --json), it never skips a
+    word the shared list reads as a URL candidate."""
+    p = (prog or "curl").lower()
+    shared = _value_word_in(prev, _URL_VALUE_LONG, _URL_VALUE_SHORT)
+    if p == "wget":
+        return shared and _value_word_in(prev, _WGET_VALUE_LONG, _WGET_VALUE_SHORT)
+    if _HTTPIE.match(p):
+        return shared and _value_word_in(prev, _HTTPIE_VALUE_LONG, _HTTPIE_VALUE_SHORT)
+    return shared
+
+
+def _value_word_in(prev: str, longs, shorts) -> bool:
     if prev.startswith("--"):
-        return prev in _URL_VALUE_LONG
+        return prev in longs
     if len(prev) < 2 or not prev.startswith("-"):
         return False
     # a short cluster: the first letter that takes a value takes the rest of the word (-XPOST) or, last, the next word
-    k = next((j for j, ch in enumerate(prev[1:], 1) if ch in _URL_VALUE_SHORT), None)
+    k = next((j for j, ch in enumerate(prev[1:], 1) if ch in shorts), None)
     return k == len(prev) - 1
 
 
 def _norm_host(auth: str) -> str:
-    return re.sub(r":[0-9]*$", "", auth.rsplit("@", 1)[-1]).lower().rstrip(".")
+    """CURLMAILAPI1118: the host as the client resolves it: %-escapes decoded (a %2E dot, a %3A443 port), userinfo and
+    port cut, the IDN dot forms (U+3002, U+FF0E, U+FF61) a dot, a soft hyphen dropped, NFKC (a circled or full-width
+    letter), lower case, trailing dots cut; blanks around the host trimmed (EVALXARGSMAIL1126, Revizor M3)"""
+    host = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), auth)
+    host = re.sub("[\u3002\uff0e\uff61]", ".", host).replace("\u00ad", "")
+    host = unicodedata.normalize("NFKC", host)
+    return re.sub(r":[0-9]*$", "", host.rsplit("@", 1)[-1].strip()).lower().rstrip(".")
+
+
+_GLOB_LIMIT = 64
+
+
+def _curl_glob_expand(t: str):
+    """CURLMAILAPI1118: ("ok", urls) with the URLs a curl glob ({a,b}, [a-c], [1-3], [1-9:2]) stands for; ("bad", None)
+    when it is no valid curl glob (curl refuses the URL, or sends it literally with -g); ("big", None) past the limit.
+    An IPv6-shaped bracket ([::1]) is kept as it stands."""
+    parts, i, n = [[""]], 0, len(t)
+    while i < n:
+        ch = t[i]
+        if ch == "{":
+            j = t.find("}", i)
+            if j < 0:
+                return "bad", None
+            parts.append(t[i + 1:j].split(","))
+            i = j + 1
+            continue
+        if ch == "[":
+            j = t.find("]", i)
+            if j < 0:
+                return "bad", None
+            inner = t[i + 1:j]
+            if ":" in inner and re.fullmatch(r"[0-9A-Fa-f:.]*", inner):
+                parts.append([t[i:j + 1]])
+                i = j + 1
+                continue
+            m = re.fullmatch(r"([0-9]+)-([0-9]+)|([A-Za-z])-([A-Za-z])", inner.split(":", 1)[0])
+            if not m:
+                return "bad", None
+            lo, hi = (int(m.group(1)), int(m.group(2))) if m.group(1) is not None else (ord(m.group(3)), ord(m.group(4)))
+            if hi < lo:
+                return "bad", None
+            if hi - lo >= _GLOB_LIMIT:
+                return "big", None
+            parts.append([str(x) for x in range(lo, hi + 1)] if m.group(1) is not None else [chr(x) for x in range(lo, hi + 1)])
+            i = j + 1
+            continue
+        parts.append([ch])
+        i += 1
+    urls = [""]
+    for alts in parts:
+        urls = [u + a for u in urls for a in alts]
+        if len(urls) > _GLOB_LIMIT:
+            return "big", None
+    return "ok", urls
+
+
+def _glob_mail_host(u: str) -> bool:
+    """CURLMAILAPI1118: a curl glob in the scheme, host or path of URL word `u` (the query cannot change where it goes)
+    whose expansion reaches a mail-only API host, or a Graph host on a send path. A glob that reaches one is a send
+    there, as a glob on a literal mail API host always was. A glob that is no valid curl glob, or one past the limit,
+    is judged as the literal text (stated limit)."""
+    head = re.split(r"[?#]", u, maxsplit=1)[0]
+    if not re.search(r"[{\[]", re.sub(r"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]", "", head)):
+        return False
+    status, alts = _curl_glob_expand(head)
+    if status != "ok":
+        return False
+    for a in alts:
+        scheme, auth, path, _query = _URL_WORD.match(a).groups()
+        if _nonliteral_value(auth):
+            continue
+        host, npath = _norm_host(auth), _norm_path(path)
+        if _mail_api_provider(host, npath) is not None:
+            return True
+        if _GRAPH_HOST.fullmatch(host) and _GRAPH_SEND_PATH.search(npath):
+            return True
+    return False
 
 
 def _norm_path(path: str) -> str:
@@ -1370,11 +1738,13 @@ def _inline_mail_api_sends(prog, rest) -> bool:
     host_header = _host_header(rest)
     cannot_tell = False
     for i, t in enumerate(rest):
-        if i and _option_value_word(rest[i - 1]):
+        if i and _option_value_word(rest[i - 1], prog):
             continue
         u = t[len("--url="):] if t.startswith("--url=") else t
         if re.search(r"\s", u) and not _URL_START.match(u):
             continue   # a header or a sentence; a URL or a variable word may hold a substitution with a space
+        if _glob_mail_host(u):
+            return True
         scheme, auth, path, query = _URL_WORD.match(u).groups()
         npath = _norm_path(path)
         if _nonliteral_value(auth):
@@ -1692,15 +2062,465 @@ def _heredoc_program_sends(cmd: str, depth: int = 0) -> bool:
     return _written_then_run(cmd, written, depth)
 
 
+def _words_mail_host(cmd: str) -> bool:
+    """EVALXARGSMAIL1126: a mail-only API host in a shell word of the line once quotes are resolved
+    (X=https://api.re''send.com/emails), which the raw text does not show"""
+    try:
+        return any(_MAIL_API_HOST.search(w) for seg in _segments_tokens(cmd) for w in seg)
+    except ValueError:
+        return False
+
+
 def is_send_invocation(cmd: str, _depth: int = 0, cwd=None) -> bool:
+    # ANSICQUOTE1127 (card 41df3b8a, Revizor 5788 M1): the tokenizers read a bash $'...' string as a plain '...' one, so a
+    # backslash-escaped quote inside it (`$'a\'b'`) ended the quote early (the rest of the line became quoted and a
+    # newline, `;` or `&&` before a send was swallowed), and in `echo $'a\' # ' ; P` the quote ended before a `#` that
+    # bash reads inside the string, so the send after it became a comment. The command is judged in three readings: as
+    # written (the reading so far: dash and a quoted heredoc body read $' as a plain quote) and with every unquoted
+    # $'...' as the single-quoted text bash makes of it (_decode_ansi_c, and _decode_ansi_c_sh, which skips comments and
+    # heredoc bodies as bash does). It is a send when ANY reading sends, and the line state below is the strictest of
+    # them, so no command judged a send before passes now. A command with a $' and a send mark is a send outright
+    # (_ansi_c_send_mark, round 4). Twin: isSendInvocation.
+    # Revizor 5852 J2: the plain decoding stays a reading of its own next to the shell-scanning one, so a form the
+    # scanner reads unlike bash is still judged as the first round judged it
+    plain = tuple(dict.fromkeys((cmd, _decode_ansi_c(cmd), _decode_ansi_c_sh(cmd))))
+    extras = tuple(dict.fromkeys(x for p in plain for x in _extra_readings(p)))
+    texts = tuple(dict.fromkeys(plain + extras))
     # MAILURLFILE1118: cwd is where a relative URL file of an HTTP client is looked up (default: this process's)
     if _depth == 0:
         _LINE_CTX[:] = [cwd, []]
-    _LINE_CTX[1].append(cmd)
+    _LINE_CTX[1].extend(texts)
     # FLEETTOFLAG1025 v4: the fleet-agent exception is decided on the WHOLE line; a wrapper body (depth > 0) can only tighten it.
     # A module-level flag is enough: the hook is one process per tool call, and the evaluation is single-threaded.
-    _LINE_EXEMPT_OK[0] = (_depth == 0 or _LINE_EXEMPT_OK[0]) and _line_clean(cmd)
-    _LINE_MAIL_HOST[0] = (_depth > 0 and _LINE_MAIL_HOST[0]) or bool(_MAIL_API_HOST.search(cmd))   # MAILCURLSEND1118
+    _LINE_EXEMPT_OK[0] = (_depth == 0 or _LINE_EXEMPT_OK[0]) and all(_line_clean(t) for t in texts)
+    _LINE_MAIL_HOST[0] = (_depth > 0 and _LINE_MAIL_HOST[0]) or any(
+        bool(_MAIL_API_HOST.search(t)) or _words_mail_host(t) for t in texts)   # MAILCURLSEND1118
+    if _ansi_c_send_mark(cmd):
+        return True
+    for bare in _ansi_c_bares(cmd):
+        if bare not in texts:
+            _LINE_CTX[1].append(bare)
+            _LINE_EXEMPT_OK[0] = _LINE_EXEMPT_OK[0] and _line_clean(bare)
+            texts = texts + (bare,)
+    if any(_reading_sends(t, _depth, fallback=t in plain or t not in extras) for t in texts):
+        return True
+    # KNOWNLIMITS1127 (M1): a $( ) or `...` inside double quotes runs too; its body is judged like a -c program
+    if _depth < _SHELL_C_DEPTH and any(_program_sends(x, _depth + 1) for b in _subst_bodies(plain)
+                                       for x in dict.fromkeys((b, _undo_dquote_escapes(b)))):
+        return True
+    return _dynamic_head_mark(texts)
+
+
+# ANSICQUOTE1127 round 4 (Revizor 5858 J3 and its structural note, Marveen 5862): three review rounds showed that a
+# reading of where a $'...' string ends can be wrong in more than one way at once (a quote in a comment or heredoc
+# body, an arithmetic `<<`, a `(` inside ${...}), and then every reading misses the send. So a command with a $' in
+# it is a send, whatever the readings say, when it also carries a send mark anywhere in its text: a mail host or
+# sender literal (_depth_send_mark, the pattern both twins already use past the depth bound), an address flag
+# (--to / --cc / --bcc or an argparse prefix of one) or an e-mail address, the last two looked for with the quote and
+# backslash characters taken out (`--t''o` is --to). This only ever adds sends. Twin: ansiCSendMark.
+_ANSI_C_ADDRESS_FLAG = re.compile(r"--(?:to?|cc?|b(?:cc?)?)(?![\w-])", re.A)
+_ANSI_C_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", re.A)
+
+
+def _ansi_c_bare(cmd: str):
+    """ANSICQUOTE1127 round 5 (Revizor 5865 J4, Marveen 5870): None when the command has no bash $'...' string, even
+    once its backslash-newlines are removed as bash removes them (J4 c: `$\\<newline>'...`). Otherwise the text the
+    rule looks at: the backslash-newlines removed, every $'...' decoded by the plain ANSI-C rules with no quote reading
+    at all (J4 a: `$'--t\\x6f'` is --to), and every quote, backslash and `#` character taken out, so no quote or
+    comment reading can hide a word. Twin: ansiCBare."""
+    flat = cmd.replace("\\\n", "")
+    if "$'" not in flat:
+        return None
+    out = []
+    i, n = 0, len(flat)
+    while i < n:
+        if flat.startswith("$'", i):
+            j = i + 2
+            while j < n and flat[j] != "'":
+                j += 2 if flat[j] == "\\" else 1
+            out.append(_ansi_c_body(flat[i + 2:min(j, n)]))
+            i = j + 1
+            continue
+        out.append(flat[i]); i += 1
+    return re.sub(r"[\"'\\#]", "", "".join(out))
+
+
+def _ansi_c_bares(cmd: str) -> tuple:
+    """ANSICQUOTE1127 round 5, review (Revizor 5892 J5): the decoder of _ansi_c_bare also opens a "string" at a `$'`
+    bash reads as plain text (`"$'"`), and then a backslash-written mark (`--\\to`, `api.\\resend.com`) decodes into a
+    tab or a carriage return. So the rule looks at two bare texts: the decoded one, and the same text NOT decoded (the
+    backslash-newlines and the quote, backslash and `#` characters taken out). Empty when the command has no $'.
+    Twin: ansiCBares."""
+    decoded = _ansi_c_bare(cmd)
+    if decoded is None:
+        return ()
+    plain = re.sub(r"[\"'\\#]", "", cmd.replace("\\\n", ""))
+    return tuple(dict.fromkeys((decoded, plain)))
+
+
+def _ansi_c_each(cmd: str) -> str:
+    """ANSICQUOTE1127, Revizor 5907 J6: a `$'` bash reads as plain text (`"$'"`, a comment, a heredoc line) shifts the
+    pairing of _ansi_c_bare by one, and the real $'...' word after it stays encoded. Here every $' is decoded on its
+    own, up to its own closing quote, whatever came before it; the bodies joined, quote, backslash and `#` characters
+    taken out. Only the mark search reads it (_ansi_c_send_mark). Twin: ansiCEach."""
+    flat = cmd.replace("\\\n", "")
+    each = []
+    i = flat.find("$'")
+    while i >= 0:
+        j = i + 2
+        while j < len(flat) and flat[j] != "'":
+            j += 2 if flat[j] == "\\" else 1
+        each.append(_ansi_c_body(flat[i + 2:min(j, len(flat))]))
+        i = flat.find("$'", i + 2)
+    return re.sub(r"[\"'\\#]", "", " ".join(each))
+
+
+def _ansi_c_inplace(cmd: str) -> tuple:
+    """KNOWNLIMITS1127 (Revizor 5919 M1, L04 / L05): the text with the $'...' words decoded IN PLACE, the pairing
+    restarted at each $' occurrence (so a plain-text `$'` before it cannot shift it), the quote, backslash and `#`
+    characters taken out: `s$'\\x65ndmail'` and `$'s\\x65nd'$'m\\x61il'` read `sendmail`. Only the mark search reads
+    it. Twin: ansiCInplace."""
+    flat = cmd.replace("\\\n", "")
+    starts = [m.start() for m in re.finditer(r"\$'", flat)][:128]
+    out = []
+    n = len(flat)
+    for k in starts:
+        res, i = [flat[:k]], k
+        while i < n:
+            if flat.startswith("$'", i):
+                j = i + 2
+                while j < n and flat[j] != "'":
+                    j += 2 if flat[j] == "\\" else 1
+                res.append(_ansi_c_body(flat[i + 2:min(j, n)]))
+                i = j + 1
+                continue
+            res.append(flat[i])
+            i += 1
+        out.append(re.sub(r"[\"'\\#]", "", "".join(res)))
+    return tuple(out)
+
+
+def _ansi_c_send_mark(cmd: str) -> bool:
+    bares = _ansi_c_bares(cmd)
+    if not bares:
+        return False
+    bares = bares + (_ansi_c_each(cmd),) + _ansi_c_inplace(cmd)
+    # the union (Marveen 5902): the raw text and the raw text without quote and backslash characters (the round-4
+    # input, c4871c2c), the text after the backslash-newlines are removed, and the bare texts
+    looked = tuple(dict.fromkeys((cmd, re.sub(r"[\"'\\]", "", cmd), cmd.replace("\\\n", "")) + bares))
+    return any(_depth_send_mark().search(s) for s in looked) or any(
+        _ANSI_C_ADDRESS_FLAG.search(s) or _ANSI_C_EMAIL.search(s) or _OSA_BARE.search(s) for s in looked)
+
+
+# KNOWNLIMITS1127 (card 2104b499): more readings of the same command, each only ADDED to the others (a send when any
+# reading sends): the backslash-newlines removed (K04, a mark split by continuations), simple brace words expanded
+# (K03, `--t{o,}`), the comments dropped by the develop rule (M2: the JS tokenizer knows no comment) and a `#` inside
+# ${...} written escaped (M4: `${x:- # y}` is no comment, the python mask read one). Twin: extraReadings.
+_BRACE_WORD = re.compile(r"([^\s'\"{}]*)\{([^\s'\"{}]*(?:,[^\s'\"{}]*)+)\}([^\s'\"]*)")
+
+
+def _brace_expand(cmd: str) -> str:
+    out = cmd
+    for _ in range(4):
+        new = _BRACE_WORD.sub(lambda m: " ".join(m.group(1) + a + m.group(3) for a in m.group(2).split(",")), out)
+        if new == out:
+            break
+        out = new
+    return out
+
+
+def _remove_continuations(cmd: str) -> str:
+    """a backslash-newline removed as bash removes it: outside quotes and inside double quotes, not inside single
+    quotes (LINECONT1126 S29 / S51). Twin: removeContinuations."""
+    out, q, i, n = [], None, 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q == "'":
+            if ch == "'":
+                q = None
+            out.append(ch); i += 1; continue
+        if ch == "\\" and i + 1 < n:
+            if cmd[i + 1] == "\n":
+                i += 2; continue
+            out.append(cmd[i:i + 2]); i += 2; continue
+        if ch == '"':
+            q = None if q == '"' else '"'
+        elif ch == "'" and q is None:
+            q = "'"
+        out.append(ch); i += 1
+    return "".join(out)
+
+
+def _escape_neutral(cmd: str) -> str:
+    """every backslash pair outside quotes written as `__`: to bash an escaped character there never opens a quote,
+    splits a word or starts a comment, and neither does `__`, so the quote and word structure stays as bash sees it while
+    the develop comment rule can no longer start a comment after an escaped blank or `;`. Inside double quotes the pair
+    stays (it is program text, e.g. a python -c string). Twin: escapeNeutral."""
+    out, q, i, n = [], None, 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q == "'":
+            if ch == "'":
+                q = None
+            out.append(ch); i += 1; continue
+        if ch == "\\" and i + 1 < n:
+            out.append("__" if q is None else cmd[i:i + 2]); i += 2; continue
+        if ch == '"':
+            q = None if q == '"' else '"'
+        elif ch == "'" and q is None:
+            q = "'"
+        out.append(ch); i += 1
+    return "".join(out)
+
+
+def _strip_comments_bash(cmd: str, drop: bool = True) -> str:
+    """bash's own comment rule (not develop's): a `#` starts a comment only at a word start, after an unescaped blank,
+    newline, `;`, `&`, `|` or `(`, or after a `)` that closes a plain subshell (not $( ), <( ), >( ), =( )), and never
+    inside ${...}. drop=True drops the comments; either way an unquoted `#` that starts none is written `_` (the same
+    literal to bash), so the develop comment rule of the tokenizer cannot start one there. Twin: stripCommentsBash."""
+    out, q, i, n = [], None, 0, len(cmd)
+    parens = []
+    word_start = True
+    while i < n:
+        ch = cmd[i]
+        if q:
+            if ch == "\\" and q == '"' and i + 1 < n:
+                out.append(cmd[i:i + 2]); i += 2; continue
+            if ch == q:
+                q = None
+            out.append(ch); i += 1; continue
+        if ch == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2]); i += 2; word_start = False; continue
+        if ch in "'\"":
+            q = ch; out.append(ch); i += 1; word_start = False; continue
+        top = parens[-1] if parens else None
+        if ch == "#" and word_start and top != "b":
+            j = cmd.find("\n", i)
+            j = n if j < 0 else j
+            if not drop:
+                out.append(cmd[i:j])
+            i = j
+            continue
+        if ch == "#":
+            out.append("_"); i += 1; word_start = False; continue
+        if cmd.startswith("${", i):
+            parens.append("b"); out.append("${"); i += 2; word_start = False; continue
+        if top == "b":
+            if ch == "}":
+                parens.pop()
+            out.append(ch); i += 1; word_start = False; continue
+        if ch == "(":
+            prev = cmd[i - 1] if i else ""
+            parens.append("s" if prev == "$" else "x" if prev and prev in "<>=" else "p")
+            out.append(ch); i += 1; word_start = True; continue
+        if ch == ")":
+            kind = parens.pop() if parens else None
+            out.append(ch); i += 1; word_start = kind == "p"; continue
+        out.append(ch); i += 1
+        word_start = ch in " \t\n;&|"
+    return "".join(out)
+
+
+def _extra_readings(cmd: str) -> tuple:
+    """the backslash-newlines removed, the other escapes outside quotes neutral (_escape_neutral) and every `#` that
+    starts no bash comment written `_` (M4: `${x:- # y}`), then that text as it is, with its simple brace words expanded
+    and with bash's comments dropped; all of it once on the command and once on _bash_pre of it."""
+    out = []
+    for src in dict.fromkeys((cmd, _bash_pre(cmd))):
+        base = _escape_neutral(_remove_continuations(src)) if "\\" in src else src
+        if "#" in base:
+            base = _strip_comments_bash(base, drop=False)
+        out.append(base)
+        if "{" in base and "," in base:
+            out.append(_brace_expand(base))
+        if "#" in base:
+            out.append(_strip_comments_bash(base))
+    for o in [cmd] + out:   # Revizor 5994 J1: the leading redirections dropped at every command start (_LEAD_REDIR_TEXT)
+        if "<" in o or ">" in o:
+            out.append(_LEAD_REDIR_TEXT.sub(lambda m: m.group(1) + m.group(2), o))
+    return tuple(o for o in dict.fromkeys(out) if o != cmd)
+
+
+# Revizor 5994 J1: redirections before the program at a command start (`2>&1 P`, `>| f P`, `<&0 P`, `> f 2>&1 P`); the
+# tokenizer cuts these at their own & or |, so they go before it. Twin: LEAD_REDIR_TEXT.
+_LEAD_REDIR_TEXT = re.compile(r"(^|[;&|\n({])([ \t]*)(?:\d*(?:<<<|<<-?|<>|<&|>&|&>>?|>>|>\||[<>])[ \t]*(?:\d+|-|[^\s;&|<>(){}]+)?[ \t]*)+", re.M)
+
+
+def _bash_pre(cmd: str) -> str:
+    """Revizor 5927 L1-L3: the command with its heredoc bodies taken out (_HEREDOC, as the tokenizer does) and its
+    comments dropped by bash's rule (_strip_comments_bash), BEFORE any other added scanner runs: an apostrophe in
+    `# it's` or in a heredoc line then cannot open a quote for them. Twin: bashPre."""
+    pre = _HEREDOC_TABS.sub(r"\1", cmd) if "<<" in cmd else cmd
+    return _strip_comments_bash(pre) if "#" in pre else pre
+
+
+# Revizor 5939 P2 b: a `<<-` heredoc ends at its delimiter after leading tabs; taking a body out a line early only adds
+# command text, so the tabs are allowed for `<<` too in this reading
+_HEREDOC_TABS = re.compile(r"(<<-?\s*['\"]?(\w+)['\"]?[^\n]*)\n.*?\n\t*\2(?=\s|$)", re.S)
+
+
+def _subst_bodies(plain) -> list:
+    """KNOWNLIMITS1127: the substitution bodies bash runs that the tokenizer keeps as text: inside double quotes (M1),
+    of every plain reading and of its _bash_pre, and inside an unquoted heredoc body (J14)."""
+    out = []
+    for p in plain:
+        for src in dict.fromkeys((p, _bash_pre(p))):
+            out += _dq_subst_bodies(src)
+        out += _heredoc_subst_bodies(p)
+    return list(dict.fromkeys(out))
+
+
+_HEREDOC_QUOTED = re.compile(r"<<-?\s*['\"\\]")
+
+
+def _heredoc_subst_bodies(cmd: str) -> list:
+    """Revizor 5927 M2 (J14): in an UNQUOTED heredoc body bash expands $( ) and `...`, so their bodies run; quotes in
+    the body are plain text there. Twin: heredocSubstBodies."""
+    if "<<" not in cmd:
+        return []
+    out = []
+    for m in _HEREDOC.finditer(cmd):
+        if _HEREDOC_QUOTED.search(m.group(1)):
+            continue
+        body = m.group(0)[len(m.group(1)) + 1:]
+        i, n = 0, len(body)
+        while i < n:
+            if body[i] == "\\":
+                i += 2
+                continue
+            if body.startswith("$(", i):
+                j = _dq_close_paren(body, i + 2)
+                out.append(body[i + 2:j])
+                i = j + 1
+                continue
+            if body[i] == "`":
+                j = i + 1
+                while j < n and body[j] != "`":
+                    j += 2 if body[j] == "\\" else 1
+                out.append(body[i + 1:j])
+                i = j + 1
+                continue
+            i += 1
+    return out
+
+
+def _dq_close_paren(cmd: str, i: int) -> int:
+    depth, q, n = 1, None, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q:
+            if ch == "\\" and q == '"':
+                i += 2
+                continue
+            if ch == q:
+                q = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in "'\"":
+            q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _dq_subst_bodies(cmd: str) -> list:
+    """KNOWNLIMITS1127 (M1): the bodies of the $( ) and `...` substitutions that stand inside double quotes (bash runs
+    them; the tokenizers kept them as quoted text). Twin: dqSubstBodies."""
+    if '"' not in cmd or ("$(" not in cmd and "`" not in cmd):
+        return []
+    out, q, i, n = [], None, 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q == "'":
+            if ch == "'":
+                q = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if q is None:
+            if ch in "'\"":
+                q = ch
+            i += 1
+            continue
+        if ch == '"':
+            q = None
+            i += 1
+            continue
+        if cmd.startswith("$(", i):   # `$((` too: when it is no arithmetic, bash runs it as a substitution
+            j = _dq_close_paren(cmd, i + 2)
+            out.append(cmd[i + 2:j])
+            i = j + 1
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and cmd[j] != "`":
+                j += 2 if cmd[j] == "\\" else 1
+            out.append(cmd[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _send_mark_text(s: str) -> bool:
+    return bool(_depth_send_mark().search(s) or _ANSI_C_ADDRESS_FLAG.search(s) or _ANSI_C_EMAIL.search(s)
+                or _OSA_BARE.search(s))
+
+
+# a whole expansion as the command word: $NAME, ${...} with its brace, a $( ) / backtick substitution or the
+# tokenizer's word for one (a fragment such as `${x:-a` that a misread line split off is not one)
+_DYNAMIC_HEAD = re.compile(r"^(?:\$[A-Za-z_][A-Za-z_0-9]*|\$\{[^{}]*\}|\$\(|`|\$__SUBST__)")
+
+
+def _dynamic_head_mark(texts) -> bool:
+    """KNOWNLIMITS1127 (Marveen 5924): text made at run time cannot be read, so a command whose head is eval is a send
+    when any reading also carries a send mark (_send_mark_text, also with the quote and backslash characters taken
+    out), and one whose head is a variable / substitution (`$X`, `${X}`, `$(...)`, a backtick) when any reading
+    carries a mail host or sender literal. Twin: dynamicHeadMark."""
+    # an eval head whose words hold an expansion: any send mark; a variable / substitution head: only a mail host,
+    # because a recipient flag, an address or a send.py word on an undecidable program is FLEETTOFLAG1025's call (a
+    # fleet CLI in a variable with an agent name after --to stays no send)
+    kinds = set()
+    for t in texts:
+        try:
+            segs = _segments_tokens(t)
+        except ValueError:
+            continue
+        for toks in segs:
+            for h in _command_heads(toks):
+                w = list(h or [])
+                while w and w[0] in ("builtin", "command"):
+                    w = w[1:]
+                if w and w[0] == "eval" and any("$" in x or "`" in x for x in w[1:]):
+                    kinds.add("eval")   # a static eval line is judged word by word (EVALXARGSMAIL1126)
+                elif w and _DYNAMIC_HEAD.match(w[0]):
+                    kinds.add("var")
+                elif w and _WRAPPER_SHELL.match(_basename(w[0])) and any(
+                        (x == "-c" or _SHELL_C_FLAG.match(x)) and k + 1 < len(w) and w[k + 1].startswith(("$", "`"))
+                        for k, x in enumerate(w)):
+                    kinds.add("var")   # Revizor 5927 M3 (J41): a shell -c program taken from a variable
+    if not kinds:
+        return False
+    looked = [s for t in texts for s in (t, re.sub(r"[\"'\\]", "", t))]
+    if "eval" in kinds and any(_send_mark_text(s) for s in looked):
+        return True
+    return any(_MAIL_MARKER.search(s) for s in looked)
+
+
+def _reading_sends(cmd: str, _depth: int, fallback: bool = True) -> bool:
+    """is_send_invocation for ONE reading of the command (ANSICQUOTE1127); the line state is set by the caller.
+    KNOWNLIMITS1127: fallback=False for an added bash-faithful reading: when it cannot be split (an unclosed quote,
+    which bash refuses too), it says nothing; the text as written keeps develop's literal fallback."""
     if _heredoc_program_sends(cmd, _depth):
         return True
     try:
@@ -1710,7 +2530,7 @@ def is_send_invocation(cmd: str, _depth: int = 0, cwd=None) -> bool:
         # Konzervativ visszaeses: csak akkor auditalunk, ha eros kuldes-literal
         # all a szovegben -- igy egy fura, de valodi kuldes nem csuszik at
         # neman, a tipikus belso parancsok viszont nem kapnak hamis pozitivot.
-        return bool(_FALLBACK_LITERALS.search(cmd) or _MAIL_MARKER.search(cmd))   # MAILURLFILE1118: a mail host too
+        return fallback and bool(_FALLBACK_LITERALS.search(cmd) or _MAIL_MARKER.search(cmd))   # MAILURLFILE1118: a mail host too
     if any(_segment_is_send(toks, _depth) for toks in segments):
         return True
     # the same command with every substitution as one undecidable word
@@ -1721,7 +2541,7 @@ def is_send_invocation(cmd: str, _depth: int = 0, cwd=None) -> bool:
     try:
         return any(_segment_is_send(toks, _depth) for toks in _segments_tokens(flat))
     except ValueError:
-        return bool(_FALLBACK_LITERALS.search(cmd) or _MAIL_MARKER.search(cmd))
+        return fallback and bool(_FALLBACK_LITERALS.search(cmd) or _MAIL_MARKER.search(cmd))
 
 # MAILGATESCRIPT1027: a mail send done by a SCRIPT FILE. is_send_invocation sees the command text only,
 # so `node send-it.mjs` or `python3 notify.py` ran a mail past the main agent's approval gate. This is the
@@ -1854,24 +2674,763 @@ def _resolve_script_paths(script, cwd, cmd_words):
     return out
 
 
-def _node_script_operand(prog, rest):
-    """node/tsx/bun/deno: the first non-option word is the script (-e/--eval code strings are
-    is_send_invocation's). `bun run x` / `deno run x` skip the run word; `npx tsx x` / `npx ts-node x` /
-    `npx node x` name the script after the runner, any other npx package is no script."""
-    words = []
-    for t in rest:
-        if t == "--":
+# EMAILGATEOPT1207: a JS runtime's own options, read per runtime, so the script (and every file or code string the
+# runtime loads BEFORE it) is found past them; the JS twin (runtimeArgs in email-send-gate.mjs) holds the same tables,
+# pinned equal by src/__tests__/email-gate-runtime-options-twin.test.ts. Before, the first word that started with `-`
+# ended the search, and a script after any option ran unread. Kinds: no value (b), a value in the same word or the next
+# (v), an optional value after `=` (o), a V8 value that must follow `=` (eq), code (code), -p's first operand as code
+# (print, printcode), a module loaded first (pre), an env file whose NODE_OPTIONS loads more (env), a package script
+# (run), a shell command (sh), a file this gate does not read that loads code (deny, denyb), the script is only parsed
+# (check), every operand is a file (multi). An option outside the table cannot be read: undecidable (a send here).
+def _opt_table(rows):
+    m = {}
+    for kind, names in rows:
+        for n in names.split():
+            m[n] = kind
+    return m
+
+
+_NODE_OPTS = _opt_table([
+    ("b", """--abort-on-uncaught-exception --allow-addons --allow-child-process --allow-wasi --allow-worker
+        --build-snapshot --completion-bash --cpu-prof --disable-sigusr1 --disable-wasm-trap-handler
+        --disallow-code-generation-from-strings --enable-etw-stack-walking --enable-fips
+        --enable-network-family-autoselection --enable-source-maps --entry-url
+        --experimental-addon-modules --experimental-async-context-frame --experimental-eventsource
+        --experimental-import-meta-resolve --experimental-inspector-network-resource
+        --experimental-network-inspection --experimental-permission --experimental-print-required-tla
+        --experimental-require-module --experimental-test-coverage --experimental-test-module-mocks
+        --experimental-transform-types --experimental-vm-modules --experimental-webstorage
+        --experimental-worker-inspection --expose-gc --force-context-aware --force-fips
+        --force-node-api-uncaught-exceptions-policy --frozen-intrinsics --heap-prof --help
+        --huge-max-old-generation-size --insecure-http-parser --interactive
+        --interpreted-frames-native-stack --jitless --no-addons --no-deprecation
+        --no-experimental-detect-module --no-experimental-fetch --no-experimental-global-customevent
+        --no-experimental-global-navigator --no-experimental-global-webcrypto
+        --no-experimental-repl-await --no-experimental-require-module --no-experimental-sqlite
+        --no-experimental-strip-types --no-experimental-websocket --no-extra-info-on-fatal-exception
+        --no-force-async-hooks-checks --no-global-search-paths --no-network-family-autoselection
+        --no-warnings --node-memory-debug --openssl-legacy-provider --openssl-shared-config
+        --pending-deprecation --permission --preserve-symlinks --preserve-symlinks-main --prof
+        --prof-process --report-compact --report-exclude-env --report-exclude-network
+        --report-on-fatalerror --report-on-signal --report-uncaught-exception --test-force-exit
+        --test-only --test-update-snapshots --throw-deprecation --tls-max-v1.2 --tls-max-v1.3
+        --tls-min-v1.0 --tls-min-v1.1 --tls-min-v1.2 --tls-min-v1.3 --trace-atomics-wait
+        --trace-deprecation --trace-env --trace-env-js-stack --trace-env-native-stack --trace-exit
+        --trace-promises --trace-sigint --trace-sync-io --trace-tls --trace-uncaught --trace-warnings
+        --track-heap-objects --use-bundled-ca --use-env-proxy --use-openssl-ca --use-system-ca
+        --v8-options --version --watch --watch-preserve-output --zero-fill-buffers
+        --experimental-strip-types --experimental-detect-module --experimental-sqlite
+        --experimental-websocket --experimental-fetch --experimental-repl-await --expose-internals
+        --allow-natives-syntax --harmony --no-opt --trace-gc -h -i -v"""),
+    ("check", "-c --check"),
+    ("v", """--allow-fs-read --allow-fs-write --conditions --cpu-prof-dir --cpu-prof-interval --cpu-prof-name
+        --diagnostic-dir --disable-proto --disable-warning --dns-result-order --experimental-default-type
+        --experimental-sea-config --experimental-test-isolation --heap-prof-dir --heap-prof-interval
+        --heap-prof-name --heapsnapshot-near-heap-limit --heapsnapshot-signal --icu-data-dir --input-type
+        --inspect-port --debug-port --inspect-publish-uid --localstorage-file --max-http-header-size
+        --max-old-space-size-percentage --network-family-autoselection-attempt-timeout
+        --redirect-warnings --report-dir --report-directory --report-filename --report-signal
+        --secure-heap --secure-heap-min --test-concurrency --test-coverage-branches
+        --test-coverage-exclude --test-coverage-functions --test-coverage-include --test-coverage-lines
+        --test-name-pattern --test-reporter-destination --test-shard --test-skip-pattern --test-timeout
+        --title --tls-cipher-list --tls-keylog --trace-event-categories --trace-event-file-pattern
+        --trace-require-module --unhandled-rejections --use-largepages --v8-pool-size --watch-kill-signal
+        --watch-path -C"""),
+    ("o", "--inspect --inspect-brk --inspect-wait"),
+    ("eq", "--max-old-space-size --max-semi-space-size --stack-size --stack-trace-limit"),
+    ("code", "-e --eval"),
+    ("print", "-p --print"),
+    ("printcode", "-pe"),
+    ("pre", "-r --require --import --loader --experimental-loader --test-reporter"),
+    ("env", "--env-file --env-file-if-exists"),
+    ("run", "--run"),
+    ("deny", "--experimental-config-file --snapshot-blob --build-snapshot-config --openssl-config"),
+    ("denyb", "--experimental-default-config-file"),
+    ("multi", "--test"),
+])
+_TSX_OPTS = _opt_table([
+    ("b", """--abort-on-uncaught-exception --allow-addons --allow-child-process --allow-wasi --allow-worker
+        --build-snapshot --completion-bash --cpu-prof --disable-sigusr1 --disable-wasm-trap-handler
+        --disallow-code-generation-from-strings --enable-etw-stack-walking --enable-fips
+        --enable-network-family-autoselection --enable-source-maps --entry-url
+        --experimental-addon-modules --experimental-async-context-frame --experimental-eventsource
+        --experimental-import-meta-resolve --experimental-inspector-network-resource
+        --experimental-network-inspection --experimental-permission --experimental-print-required-tla
+        --experimental-require-module --experimental-test-coverage --experimental-test-module-mocks
+        --experimental-transform-types --experimental-vm-modules --experimental-webstorage
+        --experimental-worker-inspection --expose-gc --force-context-aware --force-fips
+        --force-node-api-uncaught-exceptions-policy --frozen-intrinsics --heap-prof --help
+        --huge-max-old-generation-size --insecure-http-parser --interactive
+        --interpreted-frames-native-stack --jitless --no-addons --no-deprecation
+        --no-experimental-detect-module --no-experimental-fetch --no-experimental-global-customevent
+        --no-experimental-global-navigator --no-experimental-global-webcrypto
+        --no-experimental-repl-await --no-experimental-require-module --no-experimental-sqlite
+        --no-experimental-strip-types --no-experimental-websocket --no-extra-info-on-fatal-exception
+        --no-force-async-hooks-checks --no-global-search-paths --no-network-family-autoselection
+        --no-warnings --node-memory-debug --openssl-legacy-provider --openssl-shared-config
+        --pending-deprecation --permission --preserve-symlinks --preserve-symlinks-main --prof
+        --prof-process --report-compact --report-exclude-env --report-exclude-network
+        --report-on-fatalerror --report-on-signal --report-uncaught-exception --test-force-exit
+        --test-only --test-update-snapshots --throw-deprecation --tls-max-v1.2 --tls-max-v1.3
+        --tls-min-v1.0 --tls-min-v1.1 --tls-min-v1.2 --tls-min-v1.3 --trace-atomics-wait
+        --trace-deprecation --trace-env --trace-env-js-stack --trace-env-native-stack --trace-exit
+        --trace-promises --trace-sigint --trace-sync-io --trace-tls --trace-uncaught --trace-warnings
+        --track-heap-objects --use-bundled-ca --use-env-proxy --use-openssl-ca --use-system-ca
+        --v8-options --version --watch --watch-preserve-output --zero-fill-buffers
+        --experimental-strip-types --experimental-detect-module --experimental-sqlite
+        --experimental-websocket --experimental-fetch --experimental-repl-await --expose-internals
+        --allow-natives-syntax --harmony --no-opt --trace-gc -h -i -v --no-cache --no-clear-screen"""),
+    ("check", "-c --check"),
+    ("v", """--allow-fs-read --allow-fs-write --conditions --cpu-prof-dir --cpu-prof-interval --cpu-prof-name
+        --diagnostic-dir --disable-proto --disable-warning --dns-result-order --experimental-default-type
+        --experimental-sea-config --experimental-test-isolation --heap-prof-dir --heap-prof-interval
+        --heap-prof-name --heapsnapshot-near-heap-limit --heapsnapshot-signal --icu-data-dir --input-type
+        --inspect-port --debug-port --inspect-publish-uid --localstorage-file --max-http-header-size
+        --max-old-space-size-percentage --network-family-autoselection-attempt-timeout
+        --redirect-warnings --report-dir --report-directory --report-filename --report-signal
+        --secure-heap --secure-heap-min --test-concurrency --test-coverage-branches
+        --test-coverage-exclude --test-coverage-functions --test-coverage-include --test-coverage-lines
+        --test-name-pattern --test-reporter-destination --test-shard --test-skip-pattern --test-timeout
+        --title --tls-cipher-list --tls-keylog --trace-event-categories --trace-event-file-pattern
+        --trace-require-module --unhandled-rejections --use-largepages --v8-pool-size --watch-kill-signal
+        --watch-path -C --tsconfig --include --exclude --ignore"""),
+    ("o", "--inspect --inspect-brk --inspect-wait --clear-screen"),
+    ("eq", "--max-old-space-size --max-semi-space-size --stack-size --stack-trace-limit"),
+    ("code", "-e --eval"),
+    ("print", "-p --print"),
+    ("printcode", "-pe"),
+    ("pre", "-r --require --import --loader --experimental-loader --test-reporter"),
+    ("env", "--env-file --env-file-if-exists"),
+    ("run", "--run"),
+    ("deny", "--experimental-config-file --snapshot-blob --build-snapshot-config --openssl-config"),
+    ("denyb", "--experimental-default-config-file"),
+    ("multi", "--test"),
+])
+_TS_NODE_OPTS = _opt_table([
+    ("b", """-h --help -v --version -i --interactive -T --transpile-only -H --compiler-host --files --pretty
+        --skip-project --skip-ignore --prefer-ts-exts --log-error --esm --swc --show-config --emit
+        --cwd-mode --script-mode --type-check --scope --no-experimental-repl-await -p --print"""),
+    ("v", """-I --ignore -P --project -C --compiler -D --ignore-diagnostics -O --compiler-options --cwd --dir
+        --scope-dir --transpiler --experimental-specifier-resolution"""),
+    ("code", "-e --eval"),
+    ("pre", "-r --require"),
+])
+_DENO_OPTS = _opt_table([
+    ("b", """-A --allow-all -q --quiet --unstable --cached-only --no-remote --no-npm --no-config --no-lock
+        --no-prompt --no-clear-screen --no-code-cache --use-env-proxy --cpu-prof --cpu-prof-flamegraph
+        --cpu-prof-md -V --version --hide-stacktraces --parallel --clean --coverage-raw-data-only --doc
+        --no-run --permit-no-files --sanitize-ops --sanitize-resources --trace-leaks -u
+        --update-snapshots -p --print --hmr --open"""),
+    ("o", """-h --help --check --no-check --reload -r --watch --watch-hmr --watch-exclude --node-modules-dir
+        --vendor --frozen --inspect --inspect-brk --inspect-wait --env-file --allow-scripts
+        --permission-set -P --coverage --fail-fast --shuffle --changed --v8-flags --ignore-env
+        --ignore-read -R -W -I -N -E -S --unsafely-ignore-certificate-errors"""),
+    ("v", """-c --config --import-map --cert --location --seed --ext --log-level -L --conditions --ignore
+        --filter --reporter --junit-path --repeats --retry --shard --related --coverage-threshold
+        --minimum-dependency-age --node-modules-linker --cpu-prof-dir --cpu-prof-interval --cpu-prof-name
+        --port --host"""),
+    ("ov", "--lock"),
+    ("denyb", "--tunnel -t"),
+    ("pre", "--preload --require --eval-file"),
+    ("code", "--eval"),
+])
+_BUN_OPTS = _opt_table([
+    ("b", """--silent --workspaces --parallel --sequential --no-exit-on-error --watch --hot --no-clear-screen
+        --smol -b --bun --cpu-prof --cpu-prof-md --heap-prof --heap-prof-md --if-present --no-install
+        --prefer-offline --prefer-latest --expose-gc --no-deprecation --throw-deprecation
+        --zero-fill-buffers --use-system-ca --use-openssl-ca --use-bundled-ca --redis-preconnect
+        --sql-preconnect --no-addons --preserve-symlinks --preserve-symlinks-main --no-macros
+        --jsx-side-effects --ignore-dce-annotations --no-env-file -h --help -v --version --revision -i -u
+        --update-snapshots --todo --only --pass-with-no-tests --concurrent --randomize --coverage --dots
+        --only-failures"""),
+    ("o", "--inspect --inspect-wait --inspect-brk --bail"),
+    ("v", """--elide-lines -F --filter --shell --cpu-prof-name --cpu-prof-dir --cpu-prof-interval
+        --heap-prof-name --heap-prof-dir --install --port --conditions --fetch-preconnect
+        --max-http-header-size --dns-result-order --title --unhandled-rejections --console-depth
+        --user-agent --cron-title --cron-period --main-fields --extension-order --tsconfig-override -d
+        --define --drop --feature -l --loader --jsx-factory --jsx-fragment --jsx-import-source
+        --jsx-runtime --env-file --timeout --rerun-each --retry --seed --coverage-reporter --coverage-dir
+        -t --test-name-pattern --reporter --reporter-outfile --max-concurrency --path-ignore-patterns"""),
+    ("pre", "-r --preload --require --import"),
+    ("code", "-e --eval -p --print"),
+    ("cfg", "-c --config"),
+    ("cwd", "--cwd"),
+])
+_NPX_OPTS = _opt_table([
+    ("b", """-y --yes --no --no-install --ignore-existing -q --quiet --silent --offline --prefer-offline
+        --prefer-online --workspaces --include-workspace-root --legacy-peer-deps --no-audit --no-fund -v
+        --version -h --help"""),
+    ("v", "-p --package --prefix --registry --cache --userconfig --loglevel -w --workspace"),
+    ("sh", "-c --call"),
+    ("deny", "--node-options"),
+])
+# measured (bun 1.3.11): a test option's value is read only by `bun test`, a run option's only outside it
+_BUN_TEST_ONLY = {"--timeout", "--rerun-each", "--retry", "--seed", "--coverage-reporter", "--coverage-dir", "-t",
+                  "--test-name-pattern", "--reporter", "--reporter-outfile", "--max-concurrency", "--path-ignore-patterns"}
+_BUN_RUN_ONLY = {"--elide-lines", "-F", "--filter", "--shell"}
+_RUNTIME_OPTS = {"node": _NODE_OPTS, "nodejs": _NODE_OPTS, "tsx": _TSX_OPTS, "ts-node": _TS_NODE_OPTS,
+                 "deno": _DENO_OPTS, "bun": _BUN_OPTS, "npx": _NPX_OPTS}
+_DENO_SCRIPT_SUBS = {"run", "serve"}
+_DENO_FILES_SUBS = {"test", "bench"}
+_DENO_QUIET_SUBS = {"compile", "check", "fmt", "lint", "info", "doc", "install", "uninstall", "upgrade", "cache",
+                    "completions", "types", "coverage", "init", "jupyter", "publish", "add", "remove", "outdated",
+                    "clean", "help"}
+_BUN_QUIET_SUBS = {"install", "i", "add", "a", "remove", "rm", "update", "pm", "build", "init", "create", "upgrade",
+                   "link", "unlink", "outdated", "publish", "patch", "patch-commit", "info", "why", "audit",
+                   "completions", "repl"}
+_NPX_RUNNERS = {"tsx", "ts-node", "node"}
+# -i / --interactive makes these run the first script word instead of the -e / -p code (node 22.22.2, ts-node 10.9.2)
+_INTERACTIVE_RUNNERS = {"node", "nodejs", "tsx", "ts-node"}
+_REDIR_OP = re.compile(r"^(?:\d*|&)(?:>>?|<|>&|<&|>\||&>>?)$")
+_REDIR_ATTACHED = re.compile(r"^(?:\d*|&)(?:>>?|<|>&|<&|>\||&>>?)\S")
+
+
+def _without_redirections(words):
+    """The words of a command with its redirections taken out (`> out.log`, `2>&1`): they are no operand."""
+    out = []
+    i = 0
+    while i < len(words):
+        if _REDIR_OP.match(words[i]):
+            i += 2
             continue
-        if t.startswith("-"):
-            return None
-        words.append(t)
-        if len(words) == 2:
+        if not _REDIR_ATTACHED.match(words[i]):
+            out.append(words[i])
+        i += 1
+    return out
+
+
+def _script_name_word(w) -> bool:
+    """A package script name, not a path: `bun run dev`, `bun dev`."""
+    return "/" not in w and not _SCRIPT_FILE.search(w) and not re.search(r"\.[cm]?[jt]sx?$", w, re.I) and w != "."
+
+
+def _npx_bin(word) -> str:
+    return re.sub(r"^(@?[^@]+)@.*$", r"\1", word)
+
+
+def _runtime_args(prog_in, rest_in, nested=0):
+    """What a JS runtime command line loads and runs (the JS twin's runtimeArgs, key for key)."""
+    # node and nodejs drop the value of --print=<value> and read the option as a bare --print (measured on node
+    # 22.22.2): the next word is then its code unless it is an option, and the options after that word are read too.
+    # The older reading (the value is the code, the next word ends the options) is judged as well, so no verdict gets
+    # laxer: the result is the union of both, and a disagreement on test mode (it changes how scripts are judged) is
+    # undecidable.
+    a = _runtime_args_reading(prog_in, rest_in, nested, True)
+    if _basename(prog_in) not in ("node", "nodejs") or not any(w.startswith("--print=") for w in rest_in):
+        return a
+    b = _runtime_args_reading(prog_in, rest_in, nested, False)
+    for k in ("scripts", "code", "shell", "preloads", "env_files", "run_names", "configs"):
+        a[k] += b[k]
+    if b["undecidable"] and not a["undecidable"]:
+        a["undecidable"] = True
+        a["why"] = b["why"]
+    if a["multi"] != b["multi"] and not a["undecidable"]:
+        a["undecidable"] = True
+        a["why"] = "the readings of --print=<value> disagree on --test"
+    return a
+
+
+def _runtime_args_reading(prog_in, rest_in, nested, value_as_code):
+    prog = _basename(prog_in)
+    rest = _without_redirections(rest_in)
+    out = {"scripts": [], "multi": False, "code": [], "shell": [], "preloads": [], "env_files": [], "run_names": [],
+           "configs": [], "cwd_opt": None, "inner": None, "undecidable": False, "why": ""}
+    table = _RUNTIME_OPTS.get(prog)
+    if table is None:
+        return out
+
+    def stop(why):
+        out["undecidable"] = True
+        out["why"] = why
+        return out
+
+    sub = None
+    eval_given = print_mode = check_only = interactive = print_code = False
+    i = 0
+    positionals = []
+    while i < len(rest):
+        t = rest[i]
+        if t == "--":
+            positionals += rest[i + 1:]
             break
+        if t == "-" or not t.startswith("-"):
+            if sub is None and not positionals:
+                # a subcommand word, read before the script; its own options follow it
+                if prog == "tsx" and t == "watch":
+                    sub = t
+                    i += 1
+                    continue
+                if prog == "deno" and (t in _DENO_SCRIPT_SUBS or t in _DENO_FILES_SUBS or t in ("eval", "repl", "task", "x")):
+                    sub = t
+                    i += 1
+                    continue
+                if prog == "deno" and t in _DENO_QUIET_SUBS:
+                    return out
+                if prog == "bun" and t in ("run", "test", "x", "exec"):
+                    sub = t
+                    i += 1
+                    continue
+                if prog == "bun" and t in _BUN_QUIET_SUBS:
+                    return out
+            # node stops reading options at its first operand; the words after it are the script's own
+            positionals += rest[i:]
+            break
+        eq = t.find("=") if t.startswith("--") else -1
+        name = t[:eq] if eq > 0 else t
+        if prog in ("node", "nodejs", "tsx") and name.startswith("--"):
+            name = "--" + name[2:].replace("_", "-")
+        kind = table.get(name)
+        if kind is None and name.startswith("--no-") and table.get("--" + name[5:]) == "b":
+            kind = "b"
+        if kind is None and prog == "deno" and re.match(r"^--unstable-[\w-]+$", name, re.A):
+            kind = "b"
+        if kind is None and prog == "deno" and re.match(r"^--(?:allow|deny)-[\w-]+$", name, re.A):
+            kind = "o"
+        if (kind is None and prog in ("node", "nodejs", "tsx") and re.match(r"^--no-[\w-]+$", name, re.A)
+                and table.get("--" + name[5:]) is not None):
+            kind = "b"
+        if kind is None:
+            return stop("unknown option " + name)
+        if name in ("-i", "--interactive") and prog in _INTERACTIVE_RUNNERS:
+            interactive = True
+        # a V8 flag reads its value only after `=`; without one node stops before anything runs, so nothing is lost
+        if kind == "eq":
+            if eq < 0:
+                return stop(name + " without =")
+            i += 1
+            continue
+        # measured (bun 1.3.11): outside its own subcommand the option takes no word, so the script cannot be known
+        if prog == "bun" and name in (_BUN_RUN_ONLY if sub == "test" else _BUN_TEST_ONLY):
+            return stop(name + " outside its bun subcommand")
+        if kind == "ov":  # measured (deno 2.9.5, --lock): the next word is its value unless it is an option
+            i += 2 if eq < 0 and i + 1 < len(rest) and not rest[i + 1].startswith("-") else 1
+            continue
+        if kind == "cfg" and eq < 0:  # measured (bun 1.3.11): -c / --config take a value only after `=`
+            i += 1
+            continue
+        if kind in ("b", "o", "multi", "print", "denyb", "check"):
+            if kind == "multi":
+                out["multi"] = True
+            if kind == "check":
+                check_only = True
+            if kind == "print":
+                print_mode = True
+                # measured (tsx 4.21.0): tsx takes the value of --print=<value> as its code (the only reading
+                # _runtime_args asks of it); node and nodejs drop it and read a bare --print (see _runtime_args). The
+                # value is judged as code in both readings.
+                if eq > 0:
+                    out["code"].append(t[eq + 1:])
+                if eq > 0 and value_as_code:
+                    eval_given = True
+                # measured (node 22.22.2): -p / --print takes the next word as its code unless that word is an option
+                elif i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                    out["code"].append(rest[i + 1])
+                    print_code = True
+                    i += 1
+            if kind == "denyb":
+                return stop(name + " loads a file this gate does not read")
+            i += 1
+            continue
+        if eq > 0:
+            val = t[eq + 1:]
+            i += 1
+        else:
+            val = rest[i + 1] if i + 1 < len(rest) else None
+            i += 2
+        if val is None:
+            break
+        if kind in ("code", "printcode"):
+            out["code"].append(val)
+            eval_given = True
+            if kind == "printcode":
+                print_mode = True
+        elif kind == "pre":
+            out["preloads"] += val.split(",") if name == "--eval-file" else [val]
+        elif kind == "env":
+            out["env_files"].append(val)
+        elif kind == "run":
+            out["run_names"].append(val)
+        elif kind == "sh":
+            out["shell"].append(val)
+        elif kind == "cfg":
+            out["configs"].append(val)
+        elif kind == "cwd":
+            out["cwd_opt"] = val
+        elif kind == "deny":
+            return stop(name + " loads a file this gate does not read")
     if prog == "npx":
-        return (words[1] if len(words) > 1 else None) if words and words[0] in ("tsx", "ts-node", "node") else None
-    if prog in ("bun", "deno") and words and words[0] == "run":
-        return words[1] if len(words) > 1 else None
-    return words[0] if words else None
+        if not positionals:
+            return out
+        b = _npx_bin(positionals[0])
+        if b in _NPX_RUNNERS and nested < 2:
+            out["inner"] = (b, positionals[1:])
+        return out
+    if prog == "deno" and sub == "eval":
+        if positionals:
+            out["code"].append(positionals[0])
+        return out
+    if prog == "deno" and sub in ("task", "x"):
+        if sub == "task" and positionals:
+            out["run_names"].append(positionals[0])
+        return out
+    if prog == "deno" and sub == "repl":
+        return out
+    if prog == "bun" and sub == "exec":
+        if positionals:
+            out["shell"].append(positionals[0])
+        return out
+    if prog == "bun" and sub == "x":
+        b = _npx_bin(positionals[0] if positionals else "")
+        if b in _NPX_RUNNERS and nested < 2:
+            out["inner"] = (b, positionals[1:])
+        return out
+    # -e / --eval and -p <code>: the words after them are the code's arguments, nothing more runs
+    # with -i / --interactive the first script word runs instead of the code (measured on node 22.22.2, ts-node 10.9.2)
+    if check_only or (eval_given and not interactive):
+        return out
+    # a bare -p / --print (an option or `--` follows it) has no code: node, nodejs and tsx run the first script word
+    # as a script, as without it (measured on node 22.22.2), so only -p <code> stops here; the word is still judged as
+    # code too, as before, so no verdict gets laxer
+    if print_mode and print_code and not interactive:
+        return out
+    if print_mode and not interactive and positionals:
+        out["code"].append(positionals[0])
+    if out["multi"] or (prog == "deno" and sub in _DENO_FILES_SUBS) or (prog == "bun" and sub == "test"):
+        out["multi"] = True
+        out["scripts"] += [w for w in positionals if w != "-" and not w.startswith("-")]
+        return out
+    if not positionals or positionals[0] == "-":
+        return out
+    if prog == "bun" and _script_name_word(positionals[0]):
+        out["run_names"].append(positionals[0])
+        return out
+    out["scripts"].append(positionals[0])
+    return out
+
+
+def _node_script_operand(prog, rest):
+    """The first script a JS runtime runs, or None (kept for the uv reader)."""
+    a = _runtime_args(prog, rest)
+    if a["inner"]:
+        a = _runtime_args(a["inner"][0], a["inner"][1], 1)
+    return None if a["undecidable"] or not a["scripts"] else a["scripts"][0]
+
+
+def _data_url_code(spec):
+    m = re.match(r"^data:([^,]*),(.*)$", spec, re.I | re.S)
+    if not m:
+        return None
+    try:
+        if re.search(r";base64$", m.group(1), re.I):
+            import base64
+            return base64.b64decode(m.group(2), validate=False).decode("utf-8")
+        if re.search(r"%(?![0-9A-Fa-f]{2})", m.group(2)):
+            return None
+        from urllib.parse import unquote
+        return unquote(m.group(2), errors="strict")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _preload_sends(spec, prog, cwd, read_script, cmd_words, addressed) -> bool:
+    """A module a runtime loads first: a path is judged like the script; a package name is an installed module, not
+    read here (as `python -m`); a data: URL is code; a variable is undecidable (a send)."""
+    if re.match(r"^data:", spec, re.I):
+        code = _data_url_code(spec)
+        return code is None or _code_string_sends(code, "js")
+    p = spec
+    if re.match(r"^file:", p, re.I):
+        from urllib.parse import unquote, urlparse
+        u = urlparse(p)
+        if u.netloc not in ("", "localhost"):
+            return True
+        p = unquote(u.path)
+    elif not (p in (".", "..", "~") or p.startswith(("./", "../", "~/")) or os.path.isabs(p)
+              or _UNDECIDABLE_PATH.search(p)):
+        return False
+    return _script_operand_sends(p, prog, "node", cwd, read_script, cmd_words, addressed)
+
+
+_ENV_NODE_OPTIONS = re.compile(r"^[ \t]*(?:export[ \t]+)?NODE_OPTIONS[ \t]*=[ \t]*(.*)$", re.M)
+
+
+def _unquote_env_value(v):
+    s = v.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    return re.sub(r"[ \t]+#.*$", "", s)
+
+
+def _node_options_sends(value, cwd, read_script, depth, cmd_words, addressed) -> bool:
+    words = value.split()
+    if not words:
+        return False
+    a = _runtime_args("node", words)
+    # NODE_OPTIONS holds options only: an operand in it cannot be read as one
+    if a["undecidable"] or a["scripts"] or a["run_names"]:
+        return True
+    return _option_loads_send(a, "node", cwd, read_script, depth, cmd_words, addressed)
+
+
+def _env_file_sends(f, cwd, read_script, depth, cmd_words, addressed) -> bool:
+    if _UNDECIDABLE_PATH.search(f):
+        return True
+    for path in _resolve_script_paths(f, cwd, cmd_words):
+        text = read_script(path)
+        if text is None:
+            continue
+        for m in _ENV_NODE_OPTIONS.finditer(text):
+            if depth >= _SHELL_C_DEPTH or _node_options_sends(_unquote_env_value(m.group(1)), cwd, read_script,
+                                                                depth + 1, cmd_words, addressed):
+                return True
+    return False
+
+
+def _package_script_sends(name, cwd, read_script, depth, cmd_words) -> bool:
+    """--run / bun run NAME / deno task NAME: the package script's command line is judged like a typed one."""
+    if _UNDECIDABLE_PATH.search(name):
+        return True
+    for base in _cd_bases(cwd, cmd_words)[0]:
+        for fname, field in (("package.json", "scripts"), ("deno.json", "tasks")):
+            text = read_script(os.path.join(base, fname))
+            if text is None:
+                continue
+            try:
+                section = json.loads(text).get(field) or {}
+                v = section.get(name) if isinstance(section, dict) else None
+            except (ValueError, AttributeError):
+                return True  # a manifest that cannot be read names a script that cannot be known
+            line = v if isinstance(v, str) else v.get("command") if isinstance(v, dict) and isinstance(v.get("command"), str) else None
+            if line is None:
+                continue
+            if depth >= _SHELL_C_DEPTH:
+                return True
+            if is_send_invocation(line, _depth=depth + 1, cwd=base) or script_run_sends(line, base, read_script, depth + 1):
+                return True
+    return False
+
+
+def _option_loads_send(a, prog, cwd, read_script, depth, cmd_words, addressed) -> bool:
+    """Everything a runtime loads besides its script: code strings, shell commands, preloads, env files, scripts."""
+    if any(_code_string_sends(c, "js") for c in a["code"]):
+        return True
+    for s in a["shell"]:
+        if depth >= _SHELL_C_DEPTH:
+            return True
+        if is_send_invocation(s, _depth=depth + 1, cwd=cwd) or script_run_sends(s, cwd, read_script, depth + 1, cmd_words):
+            return True
+    if any(_preload_sends(p, prog, cwd, read_script, cmd_words, addressed) for p in a["preloads"]):
+        return True
+    if any(_env_file_sends(f, cwd, read_script, depth, cmd_words, addressed) for f in a["env_files"]):
+        return True
+    return any(_package_script_sends(n, cwd, read_script, depth, cmd_words) for n in a["run_names"])
+
+
+_NODE_OPTIONS_WORD = re.compile(r"^NODE_OPTIONS=(.*)$", re.S)
+_BUN_OPTIONS_WORD = re.compile(r"^BUN_OPTIONS=(.*)$", re.S)
+
+
+def _env_options_send(cwd, read_script, depth, cmd_words) -> bool:
+    """EMAILGATEOPT1207 (Dani 91432 F1): NODE_OPTIONS set on this command line (VAR=.. cmd, env VAR=.., export VAR=..)
+    is read by every node process the command starts, also one a package manager, npx or a tool starts (measured: npx
+    runs the preload in its own process and in the child). Its modules are judged whatever program heads the command."""
+    addressed = (not _FAIL_CLOSED_NEEDS_ADDRESS) or _SUBST_MARK in cmd_words or _run_is_addressed([], cmd_words)
+    for w in cmd_words:
+        m = _NODE_OPTIONS_WORD.match(w)
+        if m and _node_options_sends(m.group(1), cwd, read_script, depth, cmd_words, addressed):
+            return True
+    return False
+
+
+# EMAILGATEOPT1207 (Dani 91432 F2): bun's own preloads besides -r / --preload: BUN_OPTIONS on the command line (read like
+# bun's options), and the `preload` list of a bunfig.toml (--config FILE, else ./bunfig.toml where bun runs, and the
+# user's $XDG_CONFIG_HOME/.bunfig.toml / ~/.bunfig.toml). Measured on bun 1.3.11: both run before the script.
+# The one shape read (Dani 38742), the JS twin's BUNFIG_PRELOAD: a `preload` word left outside it is a send.
+# Round 4 (Samu 91612, Dani 91614), as in the JS twin: a backslash outside a whole-line comment is a send too (a
+# quoted key with a \ escape ran the preload in bun 1.3.11, inline tables and the key-newline-= shape included).
+_BUNFIG_PRELOAD = re.compile(r"^[ \t]*preload[ \t]*=[ \t]*(\"[^\"\\\]\n]*\"|\[(?:[ \t\r\n,]|\"[^\"\\\]\n]*\")*\])", re.M)
+
+
+def _bunfig_sends(path, cwd, read_script, cmd_words, addressed) -> bool:
+    text = read_script(path)
+    if text is None:
+        return False
+    # Round 5 (Dani), as in the JS twin: a triple quote anywhere is a send.
+    if '"""' in text or "'''" in text:
+        return True
+    if not re.search(r"\bpreload\b|\\", text):
+        return False
+    rest = text
+    for m in _BUNFIG_PRELOAD.finditer(text):
+        rest = rest[:m.start()] + " " * (m.end() - m.start()) + rest[m.end():]
+        for q in re.finditer(r"\"([^\"\n]*)\"", m.group(1)):
+            p = os.path.join(os.path.dirname(path), q.group(1)) if q.group(1).startswith(("./", "../")) else q.group(1)
+            if _preload_sends(p, "bun", cwd, read_script, cmd_words, addressed):
+                return True
+    return bool(re.search(r"\bpreload\b|\\", re.sub(r"(?m)^[ \t]*#.*$", "", rest)))
+
+
+def _bun_loads_send(a, cwd, read_script, depth, cmd_words, addressed) -> bool:
+    configs = list(a["configs"])
+    for w in cmd_words:
+        m = _BUN_OPTIONS_WORD.match(w)
+        if not m:
+            continue
+        o = _runtime_args("bun", m.group(1).split())
+        # BUN_OPTIONS holds options only: an operand in it cannot be read as one
+        if o["undecidable"] or o["scripts"] or o["run_names"]:
+            return True
+        if _option_loads_send(o, "bun", cwd, read_script, depth, cmd_words, addressed):
+            return True
+        configs += o["configs"]
+    if configs:
+        return any(_UNDECIDABLE_PATH.search(c)
+                   or any(_bunfig_sends(p, cwd, read_script, cmd_words, addressed)
+                          for p in _resolve_script_paths(c, cwd, cmd_words)) for c in configs)
+    bases = _cd_bases(cwd, cmd_words)[0]
+    home = [os.path.join(d, ".bunfig.toml") for d in (os.environ.get("XDG_CONFIG_HOME"), os.path.expanduser("~")) if d]
+    return any(_bunfig_sends(p, cwd, read_script, cmd_words, addressed)
+               for p in [os.path.join(b, "bunfig.toml") for b in bases] + home)
+
+
+# EMAILGATEOPT1207 (Dani 91432 F3): package-manager runners. bunx is `bun x`; npm exec / npm x read npx's options;
+# pnpm exec / dlx read pnpm's own (pnpm help exec / dlx, pnpm 10.32.1), -c (shell mode) runs the words as a shell line;
+# yarn is not installed here, so it has no option table: any yarn option with exec / dlx is undecidable. An option a table does not know hides
+# which program runs: undecidable (a send). The JS twin's pkgRunnerArgs, key for key.
+_PKG_RUNNER = re.compile(r"^(bunx|pnpm|yarn|npm)$", re.I)
+_PNPM_OPTS = _opt_table([
+    ("b", """--color --no-color --aggregate-output -h --help --no-reporter-hide-prefix --parallel -r --recursive
+        --report-summary -c --shell-mode --stream --use-stderr -w --workspace-root --fail-if-no-match -s --silent
+        -v --version"""),
+    ("v", """-C --dir --loglevel --resume-from -F --filter --filter-prod --changed-files-ignore-pattern --test-pattern
+        --allow-build --package --reporter --workspace-concurrency"""),
+])
+
+
+def _pkg_runner_args(prog_in, rest):
+    prog = _basename(prog_in).lower()
+    out = {"inner": None, "shell": [], "undecidable": False, "why": ""}
+
+    def stop(why):
+        out["undecidable"] = True
+        out["why"] = why
+        return out
+
+    if prog == "bunx":
+        a = _runtime_args("bun", ["x"] + list(rest))
+        return {"inner": a["inner"], "shell": [], "undecidable": a["undecidable"], "why": a["why"]}
+    words = _without_redirections(rest)
+    runs = any(w in ("exec", "dlx", "x") for w in words)
+    table = _NPX_OPTS if prog == "npm" else _PNPM_OPTS if prog == "pnpm" else {}
+    opts, positionals = [], []
+    shell_mode = False
+    i = 0
+    while i < len(words):
+        t = words[i]
+        if t == "--":
+            positionals += words[i + 1:]
+            break
+        if not t.startswith("-") or t == "-":
+            positionals.append(t)
+            # past the command and the program word, the rest belongs to the program
+            if len(positionals) >= 2 and positionals[0] in ("exec", "dlx", "x"):
+                positionals += words[i + 1:]
+                break
+            i += 1
+            continue
+        eq = t.find("=") if t.startswith("--") else -1
+        name = t[:eq] if eq > 0 else t
+        kind = table.get(name)
+        if kind is None:
+            return stop("unknown %s option %s" % (prog, name)) if runs else out
+        if prog == "pnpm" and name in ("-c", "--shell-mode"):
+            shell_mode = True
+        if kind == "v" and eq < 0:
+            opts += [t, words[i + 1] if i + 1 < len(words) else None]
+            i += 2
+            continue
+        if kind == "sh":
+            if eq > 0:
+                out["shell"].append(t[eq + 1:])
+                i += 1
+            else:
+                out["shell"].append(words[i + 1] if i + 1 < len(words) else "")
+                i += 2
+            continue
+        if kind == "deny":
+            return stop(name + " loads code this gate does not read")
+        opts.append(t)
+        i += 1
+    sub = positionals[0] if positionals else None
+    run_words = positionals[1:]
+    if prog == "npm":
+        if sub not in ("exec", "x"):
+            return out
+        a = _runtime_args("npx", [o for o in opts if o is not None] + (["--"] + run_words if run_words else []))
+        return {"inner": a["inner"], "shell": out["shell"] + a["shell"], "undecidable": a["undecidable"], "why": a["why"]}
+    if prog == "pnpm" and sub not in ("exec", "dlx"):
+        return out
+    if prog == "yarn":
+        if sub not in ("exec", "dlx"):
+            return out
+        if sub == "exec":
+            out["shell"].append(" ".join(run_words))
+            return out
+    if shell_mode:
+        out["shell"].append(" ".join(run_words))
+        return out
+    b = _npx_bin(run_words[0] if run_words else "")
+    if b in _NPX_RUNNERS:
+        out["inner"] = (b, run_words[1:])
+    return out
+
+
+def _pkg_run_sends(prog, rest, cwd, read_script, depth, cmd_words, addressed) -> bool:
+    p = _pkg_runner_args(prog, rest)
+    if p["undecidable"]:
+        return True
+    if _option_loads_send({"code": [], "shell": p["shell"], "preloads": [], "env_files": [], "run_names": []}, "node",
+                          cwd, read_script, depth, cmd_words, addressed):
+        return True
+    if not p["inner"]:
+        return False
+    if _address_flag_given(rest):
+        return True
+    return _runtime_run_sends(p["inner"][0], p["inner"][1], cwd, read_script, depth, cmd_words, addressed, 1)
+
+
+def _runtime_run_sends(prog, rest, cwd, read_script, depth, cmd_words, addressed, nested=0) -> bool:
+    """The JS-runtime branch of _head_runs_sender_script (the JS twin's runtimeRunSends)."""
+    a = _runtime_args(prog, rest, nested)
+    if a["undecidable"]:
+        return True
+    # NODE_OPTIONS on the command line is judged in script_run_sends, for every program (Dani 91432 F1)
+    if a["cwd_opt"] is not None:
+        cmd_words = list(cmd_words) + ["cd", a["cwd_opt"]]  # bun --cwd DIR: the script and bunfig.toml are read there
+    if _option_loads_send(a, prog, cwd, read_script, depth, cmd_words, addressed):
+        return True
+    # a bun command that runs code (a script, a package script, code, tests, a runner) loads bun's preloads first
+    bun_runs = (a["scripts"] or a["run_names"] or a["code"] or a["shell"] or a["preloads"] or a["multi"] or a["inner"])
+    if prog == "bun" and bun_runs and _bun_loads_send(a, cwd, read_script, depth, cmd_words, addressed):
+        return True
+    if a["inner"]:
+        if _address_flag_given(rest):
+            return True
+        return _runtime_run_sends(a["inner"][0], a["inner"][1], cwd, read_script, depth, cmd_words, addressed, nested + 1)
+    # MAILGATESCRIPT1027 R1: npx with another package than the tsx / ts-node / node runner form is no script run
+    if prog == "npx":
+        return False
+    if _address_flag_given(rest):
+        return True
+    for s in a["scripts"]:
+        if a["multi"] and _UNDECIDABLE_PATH.search(s) and "$" not in s:
+            if addressed:  # a test-file pattern the runner expands itself: as a missing script
+                return True
+            continue
+        if _script_operand_sends(s, prog, "node", cwd, read_script, cmd_words, addressed):
+            return True
+    return False
+
 
 
 def _nonliteral_value(val: str) -> bool:
@@ -2244,33 +3803,17 @@ def _judge_candidates(paths, kind, read_script):
 
 
 def _python_module(rest):
-    """MAILGATESCRIPT1027 R1: MOD of `-m MOD` / `-mMOD` among the interpreter options, else None."""
-    i = 0
-    while i < len(rest):
-        t = rest[i]
-        if t == "-m":
-            return rest[i + 1] if i + 1 < len(rest) else None
-        if re.match(r"^-m[^-]", t):
-            return t[2:]
-        # MAILGATEDIRZIP1027: -m at the end of a cluster of flags without a value (`-um MOD`, `-BmMOD`)
-        cluster = re.match(r"^-[bBdEhiIOPqRsSuvVx]+m(.*)$", t)
-        if cluster:
-            return cluster.group(1) or (rest[i + 1] if i + 1 < len(rest) else None)
-        if t in _PY_OPT_WITH_ARG:
-            i += 2
-            continue
-        if t.startswith("-") and t != "--" and not t.startswith("-c"):
-            i += 1
-            continue
-        return None
-    return None
+    """MAILGATESCRIPT1027 R1: MOD of `-m MOD` / `-mMOD` / `-um MOD` among the interpreter options, else None
+    (EMAILGATEOPT1207: read by _python_args, past every option python knows)."""
+    return _python_args(rest)["module"]
+
 
 
 # JSCDSEND1104 (Samu 69538 / 69623): a run is ADDRESSED when the command names a recipient: --to / --cc / --bcc (any
 # value) or an e-mail address anywhere in it. The two gates differ HERE, and only here:
-#   - the sub-agent gate (email-send-gate.mjs, a hard deny) calls the fail-closed branches (an undecidable cd or -m, a
-#     missing or unreadable script) a send only on an addressed run, or a developer's `cd $WT && python3 -m pytest`
-#     would be refused; an undecidable SCRIPT PATH is a send there on every run too (ISSUE2582, Samu 72403);
+#   - the sub-agent gate (email-send-gate.mjs, a hard deny) calls the fail-closed branches (a missing or unreadable
+#     script) a send only on an addressed run; an undecidable SCRIPT PATH (ISSUE2582, Samu 72403) and an undecidable
+#     cd before a relative script or -m (MAILGATEBASHC1209) are a send there on every run too;
 #   - this gate (the main agent's approval gate) keeps them fail-closed on every run: it guards the owner's real mail,
 #     a script can carry the address inside, and the cost of a false positive is an approval request, not a denial.
 # A READABLE sender is a send on both. script-run-cases.json holds both expected verdicts per row (main / sub).
@@ -2336,8 +3879,11 @@ def _head_runs_sender_script(toks, cwd, read_script, depth, cmd_words) -> bool:
     # Samu 69648 (3a): after a command-substitution cd, what runs is out of sight even without an address
     addressed = (not _FAIL_CLOSED_NEEDS_ADDRESS) or _SUBST_MARK in cmd_words or _run_is_addressed(rest, cmd_words)
     if _PYTHON.match(prog):
-        module = _python_module(rest)
-        script = None if module else _python_script_operand(rest)[0]
+        pa = _python_args(rest)
+        if pa["undecidable"]:
+            return True  # EMAILGATEOPT1207: an option this gate cannot read hides where the script is
+        module = pa["module"]
+        script = None if module else pa["script"]
         if _address_flag_given(rest):
             # COPYGATEDRAFTFP1104: an address is a send (also under -m / -c, where no file is named), unless the script
             # file and everything it imports is visible here and the walk finds no send (_py_walk_verdict). A PYTHON*
@@ -2345,20 +3891,25 @@ def _head_runs_sender_script(toks, cwd, read_script, depth, cmd_words) -> bool:
             # 69345: code the interpreter runs at START-UP, before the script (a .pth line, sitecustomize,
             # usercustomize in a writable site-packages), is not visible to the walk; only -I with -S (or -E -s -S)
             # turns it off, so without them the old rule holds (the approval gate names the fix: draft_isolation_hint).
-            if not _address_run_judgeable(rest, module, script, cwd, cmd_words, toks[0]):
+            # EMAILGATEOPT1207: a module imported before the script (-W category, -X presite) is outside the walk
+            if pa["imports"] or not _address_run_judgeable(rest, module, script, cwd, cmd_words, toks[0]):
                 return True
             return _py_address_run_sends(_resolve_script_paths(script, cwd, cmd_words), read_script)
+        # EMAILGATEOPT1207: -W category / -X presite modules: python imports them from the script's folder (or the cwd)
+        # before the script
+        script_dirs = [os.path.dirname(p) for p in _resolve_script_paths(script, cwd, cmd_words)] if script is not None else []
+        import_words = list(cmd_words) + [w for d in script_dirs for w in ("cd", d)]
+        if any(_python_module_sends(m, cwd, import_words, read_script, addressed) for m in pa["imports"]):
+            return True
         if module:
             return _python_module_sends(module, cwd, cmd_words, read_script, addressed)
         kind = "py"
     elif _NODEISH.match(prog):
-        script = _node_script_operand(prog, rest)
-        # MAILGATESCRIPT1027 R1: npx with another package than the tsx / ts-node / node runner form is no script run
-        if prog == "npx" and script is None:
-            return False
-        if _address_flag_given(rest):
-            return True
-        kind = "node"
+        # EMAILGATEOPT1207: the runtime's own options are read, so the script is found past them
+        return _runtime_run_sends(prog, rest, cwd, read_script, depth, cmd_words, addressed)
+    elif _PKG_RUNNER.match(prog):
+        # EMAILGATEOPT1207 (Dani 91432 F3): bunx / pnpm exec|dlx / yarn dlx|exec / npm exec|x run a runner like npx
+        return _pkg_run_sends(prog, rest, cwd, read_script, depth, cmd_words, addressed)
     elif _subst_artefact(toks[0]):
         return False  # Samu 69682: a piece of a cut command substitution, not a file that runs
     elif _SCRIPT_FILE.search(toks[0]) or "/" in toks[0]:
@@ -2393,6 +3944,11 @@ def _head_runs_sender_script(toks, cwd, read_script, depth, cmd_words) -> bool:
         return False
     if script is None:
         return False
+    return _script_operand_sends(script, prog, kind, cwd, read_script, cmd_words, addressed)
+
+
+def _script_operand_sends(script, prog, kind, cwd, read_script, cmd_words, addressed) -> bool:
+    """The script operand of an interpreter run (also a module a JS runtime preloads by path, EMAILGATEOPT1207)."""
     if _UNDECIDABLE_PATH.search(script):
         return True  # what runs is undecidable here: a send, addressed or not (ISSUE2582: the JS twin agrees now)
     if addressed and _relative_under_undecidable_cd(script, cwd, cmd_words):
@@ -2945,7 +4501,7 @@ def _uv_program_text_sends(kind, text, cwd, depth, texts) -> bool:
     if text is None or _UV_WHOLE_EXPANSION.match(text):
         return True   # cannot be told: counts as a send
     if kind in ("sh", "src"):
-        return bool(is_send_invocation(text) or script_run_sends(text, cwd)
+        return bool(_program_sends(text) or script_run_sends(text, cwd)
                     or (depth < _SHELL_C_DEPTH and _uv_sends(text, cwd, depth + 1, texts)))
     return _heredoc_body_sends(text, kind)
 
@@ -3170,7 +4726,7 @@ def _uv_xargs_sends(words, cwd, texts, parallel=False) -> bool:
             if repl:
                 text = text.replace(repl, _UV_PROBE_ADDR)
             text = _UV_POSITIONAL.sub(_UV_PROBE_ADDR, text)
-            if is_send_invocation(text) or script_run_sends(text, cwd):
+            if _program_sends(text) or script_run_sends(text, cwd):
                 return True
     return False
 
@@ -3266,7 +4822,7 @@ def unverifiable_send_construction(cmd: str, cwd=None, _depth: int = 0) -> bool:
 #   - the use comes AFTER the assignment and is a plain `$D` / `${D}`, unquoted or double-quoted, and is not followed
 #     by `:`, `[` or `(` (zsh reads `$D:h` as a modifier and `$D[1]` as a subscript); `'$D'` and `\$D` are the
 #     literal text, `${D%x}` and the like are not filled in;
-#   - a `cd $D` / `pushd $D` word is left alone (_assigned_cd_dirs has its own, older rule for it).
+#   - a `cd $D` / `pushd $D` word is bound only when the value is absolute and the use starts the word (CDABSBIND).
 # Heredoc bodies are not touched (B below judges a body only when the shell does not expand it). The JS twin
 # (email-send-gate.mjs :: bindLiteralVars) does the same; script-run-cases.json binds the two.
 # Samu 72415 (measured on 7 days of the fleet's sub-agent calls): a `for` anywhere switched the binding off, and
@@ -3556,11 +5112,13 @@ def _bind_literal_vars(cmd: str) -> str:
         for k, w in enumerate(words):
             prev = words[k - 1]["text"] if k else None
             prev2 = words[k - 2]["text"] if k > 1 else None
-            if prev in ("cd", "pushd") or (prev == "--" and prev2 in ("cd", "pushd")):
-                continue
+            at_cd = prev in ("cd", "pushd") or (prev == "--" and prev2 in ("cd", "pushd"))
             for name, start, end in w["refs"]:
                 b = binds.get(name)
                 if b is None or idx <= b[0]:
+                    continue
+                # CDABSBIND: a cd target only when the value is absolute (no CDPATH) and the use starts the word
+                if at_cd and not (b[1].startswith("/") and re.match(r'^"?\$\{?' + re.escape(name) + r'(?![A-Za-z0-9_])', w["text"])):
                     continue
                 if b[2] and any(segs[j]["sep_after"] != "&&" for j in range(b[0], idx)):
                     continue
@@ -3754,6 +5312,10 @@ def _outside_bodies(cmd: str, lo: int, hi: int) -> str:
 def script_run_sends(cmd: str, cwd, read_script=None, depth: int = 0, _cd_words=()) -> bool:
     if read_script is None:
         read_script = _read_script_head
+    # ANSICQUOTE1127 round 5 (J4 b): a script run behind a $'...' form is also judged on the bare text (_ansi_c_bare)
+    for bare in _ansi_c_bares(cmd):
+        if bare != cmd and script_run_sends(bare, cwd, read_script, depth, _cd_words):
+            return True
     cmd = _decode_ansi_c(cmd)   # Revizor 4123 L1, L3: `$'--to'`, `bash -c $'...'` read as the shell reads them
     cmd = _bind_literal_vars(cmd)
     written = _written_scripts(cmd, cwd)
@@ -3787,6 +5349,8 @@ def script_run_sends(cmd: str, cwd, read_script=None, depth: int = 0, _cd_words=
         cmd_words.append(_PY_REBOUND_MARK)
     if any(_head_runs_sender_script(h, cwd, read_script, depth, cmd_words)
            for toks in segments for h in _command_heads(toks)):
+        return True
+    if _env_options_send(cwd, read_script, depth, cmd_words):
         return True
     return _flat_addressed_run_sends(cmd, cwd, read_script, depth, cmd_words)
 
@@ -3854,6 +5418,116 @@ def _decode_ansi_c(cmd: str) -> str:
         if ch in "'\"":
             q = ch
         out.append(ch); i += 1
+    return "".join(out)
+
+
+_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*((?:[^\s;&|()<>'\"\\]|\\.|'[^']*'|\"[^\"]*\")+)")
+
+
+def _decode_ansi_c_sh(cmd: str) -> str:
+    """ANSICQUOTE1127 (Revizor 5843 J1): _decode_ansi_c as bash scans the line. A comment (an unquoted `#` at the start
+    of a word, up to the newline) is dropped and a heredoc body (the lines after the operator's line, up to the
+    delimiter line) is copied as it is: their quotes open nothing, so an apostrophe in `# it's` or in a heredoc line no longer
+    stops the $'...' words after it from being decoded. A $$ is the pid and moves on as one unit. A body for a shell
+    is judged on its own (_heredoc_program_sends), where it is decoded in turn. Revizor 5852 J2: `<<<` is a here-string,
+    `<<` inside (( )) / $(( )) is a shift, a comment inside backticks ends at the closing backtick, a backslash-newline
+    keeps the word state, and a `#` inside ${...} or arithmetic is no comment. Only is_send_invocation reads this, as
+    its third reading next to the text as written and _decode_ansi_c. Twin: decodeAnsiCSh."""
+    if "$'" not in cmd and '$"' not in cmd:
+        return cmd
+    out = []
+    q = None
+    i, n = 0, len(cmd)
+    # open constructs, innermost last: "s" $( , "p" plain ( , "a" arithmetic (( / $(( , "b" ${ , "t" a backtick
+    parens = []
+    subst_close_at = -1
+    word_start = True     # the next character starts a word (a `#` there opens a comment)
+    pending = []          # heredocs opened on this line: (delimiter, strip leading tabs)
+    while i < n:
+        ch = cmd[i]
+        if q:
+            if ch == "\\" and q == '"' and i + 1 < n:
+                out.append(cmd[i:i + 2]); i += 2; continue
+            if ch == q:
+                q = None
+            out.append(ch); i += 1; continue
+        top = parens[-1] if parens else None
+        if ch == "\\" and i + 1 < n:
+            # a backslash-newline is removed by bash: the word state goes on as before it (Revizor 5852 J2 d)
+            out.append(cmd[i:i + 2]); i += 2
+            if cmd[i - 1] != "\n":
+                word_start = False
+            continue
+        if ch == "#" and word_start and top not in ("a", "b"):
+            # a comment ends at the newline, or inside backticks at the closing backtick (Revizor 5852 J2 c, e)
+            j = i
+            while j < n and cmd[j] != "\n" and not (cmd[j] == "`" and "t" in parens):
+                j += 1
+            i = j   # dropped, as bash drops it (the JS tokenizer knows no comment)
+            continue
+        if ch == "\n":
+            out.append(ch); i += 1; word_start = True
+            for delim, strip in pending:
+                while i < n:
+                    j = cmd.find("\n", i)
+                    j = n if j < 0 else j + 1
+                    line = cmd[i:j]
+                    out.append(line); i = j
+                    if (line.rstrip("\n").lstrip("\t") if strip else line.rstrip("\n")) == delim:
+                        break
+            pending = []
+            continue
+        if ch == "`":
+            if top == "t":
+                parens.pop(); word_start = False
+            else:
+                parens.append("t"); word_start = True
+            out.append(ch); i += 1; continue
+        if cmd.startswith("<<<", i):
+            out.append("<<<"); i += 3; word_start = False; continue   # a here-string (Revizor 5852 J2 a)
+        if cmd.startswith("<<", i) and "a" not in parens:   # in (( )) / $(( )) it is a shift (J2 b)
+            m = _HEREDOC_OP.match(cmd, i)
+            if m:
+                delim = re.sub(r"\\(.)", r"\1", re.sub(r"'([^']*)'|\"([^\"]*)\"", lambda x: x.group(1) or x.group(2) or "", m.group(2)))
+                pending.append((delim, m.group(1) == "-"))
+                out.append(m.group(0)); i = m.end(); word_start = False; continue
+        if ch == "$" and cmd.startswith("$$", i):
+            out.append("$$"); i += 2; word_start = False; continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            j = i + 2
+            while j < n and cmd[j] != "'":
+                j += 2 if cmd[j] == "\\" else 1
+            text = _ansi_c_body(cmd[i + 2:min(j, n)])
+            out.append("'" + text.replace("'", "'\\''") + "'")
+            i = j + 1; word_start = False
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == '"':
+            i += 1   # a locale $"..." string is the "..." string
+            continue
+        if cmd.startswith("$((", i):
+            parens.append("a"); out.append("$(("); i += 3; word_start = False; continue
+        if cmd.startswith("((", i) and word_start:
+            parens.append("a"); out.append("(("); i += 2; word_start = False; continue
+        if top == "a" and cmd.startswith("))", i):
+            parens.pop(); out.append("))"); i += 2; word_start = False; continue
+        if cmd.startswith("${", i):
+            parens.append("b"); out.append("${"); i += 2; word_start = False; continue
+        if ch == "}" and top == "b":
+            parens.pop(); out.append(ch); i += 1; word_start = False; continue
+        if ch == "#" and top == "b" and i > 0 and cmd[i - 1] in " \t\n;&|(":
+            # Revizor 5852 J2 e: no comment inside ${...}; written escaped (the same word to bash) so that the
+            # tokenizer's comment rule does not drop the rest of the line either
+            out.append("\\#"); i += 1; continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            parens.append("s"); out.append("$("); i += 2; word_start = True; continue
+        if ch == "(":
+            parens.append("p")
+        elif ch == ")" and parens and parens[-1] in ("s", "p") and parens.pop() == "s":
+            subst_close_at = i
+        if ch in "'\"":
+            q = ch
+        out.append(ch); i += 1
+        word_start = top not in ("a", "b") and (ch in " \t;&|(" or (ch == ")" and subst_close_at != i - 1))
     return "".join(out)
 
 
@@ -4614,6 +6288,24 @@ def strip_for_accent(prose: str) -> str:
     return ACCENT_MASK.sub(" ", prose)
 
 
+# HYPHSUFFIX1119 (2026-11-19, #2920 review): a Hungarian suffix is written with a hyphen after a foreign word, a quote
+# or Markdown ('`<term>`-ot', '"<phrase>"-ot', '„<phrase>”-ot', '*<bold>*-ot', '(<x>)-ot'). HYPHEN_WORD takes letters
+# only, so the closing mark cut the suffix off, and its fragment was checked as a standalone word: 'ot' -> 'öt'.
+# Measured on 637 real outgoing messages: 5 false refusals, all this shape. The mask removes the hyphen and the suffix
+# when the character right before the hyphen is a closing mark (backtick, quote, '*', '_', ')', ']'). It runs on the
+# raw text, before TECHNICAL, because TECHNICAL turns a code span into a space and the closing backtick would be gone.
+# Same limits as the unit-sign branch (ISSUE1838COPYGATE): at most 4 Hungarian Latin letters, end pinned, so a longer
+# compound part ('"x"-csatornan') and a suffix with a Cyrillic or Greek letter are still checked. Accent check only:
+# the homoglyph and double-hyphen rules keep the unmasked prose. A prose dash (' - ot') has a space before the hyphen
+# and is not touched.
+ATTACHED_SUFFIX = re.compile(r"""(?<=[`"'”’»*_)\]])-[a-záéíóöőúüű]{1,4}(?![^\W\d_])""")
+
+
+def strip_attached_suffix(text: str) -> str:
+    """Remove a hyphen-attached Hungarian suffix after a closing mark (HYPHSUFFIX1119), for the accent check only."""
+    return ATTACHED_SUFFIX.sub("", text)
+
+
 def strip_for_name(text: str) -> str:
     """A nev-ellenorzes maszkja: csak az egyertelmuen technikai regiok esnek ki."""
     return NAME_MASK.sub(" ", text)
@@ -5039,7 +6731,8 @@ def audit(text: str):
         )
     # EKEZETMASZK1018: the accent check runs on the text after the ADDITIONAL identifier mask (anchor, flag, /path);
     # the homoglyph and double-hyphen rules above still see the TECHNICAL-masked prose, unchanged.
-    accent_prose = strip_for_accent(prose)
+    # HYPHSUFFIX1119: a hyphen-attached suffix after a closing mark is removed first, on the raw text.
+    accent_prose = strip_for_accent(strip_technical(strip_attached_suffix(plain)))
     tok_pos = accent_check_tokens(accent_prose)
     words = [w for w, _ in tok_pos]
     if is_hungarian(plain) or accentless_evidence(tok_pos, accent_prose):
@@ -5345,6 +7038,18 @@ def main():
         # on Discord had no gate on that path at all -- same audit, no MarkdownV2
         # unescaping (on Discord a backslash is a literal the author typed).
         channel_gate(tool_input, "Discord", unescape_mdv2=False)  # exits; never falls through
+    if re.search(r"slack.*__(reply|edit_message)$", tool, re.I):
+        # GATESLACK1015: the matcher and this dispatch named the Telegram and
+        # Discord send tools only, so on an install that talks through Slack no
+        # send was audited, and the hook still exited 0. Slack mrkdwn is like
+        # Discord: a backslash is a literal the author typed, so no MarkdownV2
+        # unescaping.
+        channel_gate(tool_input, "Slack", unescape_mdv2=False)  # exits; never falls through
+    if re.search(r"gromzo.*__reply$", tool, re.I):
+        # CODEXGROMZOCH1213: a relay-mode Codex agent's Gromzo reply. The dashboard runs this gate itself before
+        # mxd sends (routes/gromzo-relay.ts), with the text as a channel reply's. Gromzo text is plain: no
+        # MarkdownV2 unescaping.
+        channel_gate(tool_input, "Gromzo", unescape_mdv2=False)  # exits; never falls through
     # COPYGATEMATCHER904: the hook is REGISTERED for manage_email, create_draft,
     # update_draft and the Gmail connector's reply/send_message/forward tools,
     # but this dispatch only ever recognised a tool NAME containing
@@ -5477,6 +7182,16 @@ def main():
 
 
 if __name__ == "__main__":
+    # HOOKVERDICT1202: the main branch ran. The launcher lets an exit 0 through only with this mark. The own (protected)
+    # hooks dir goes to the END of sys.path, so it shadows nothing the gate imports.
+    # A missing helper leaves no mark (the launcher then denies); it never breaks the gate itself.
+    import os, sys
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+    try:
+        import gate_verdict
+        gate_verdict.mark_entered()
+    except Exception:
+        pass
     try:
         main()
     except SystemExit:

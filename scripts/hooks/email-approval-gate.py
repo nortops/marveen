@@ -241,7 +241,10 @@ def script_source_loads_only_builtins(data):
     if any(s in text for s in (
             "node:module", "node:vm", "node:worker_threads", "node:child_process", "node:inspector",
             "node:wasi", "node:repl", "child_process", "worker_threads", "--require", "--import",
-            "--loader", "--experimental-loader")):
+            "--loader", "--experimental-loader",
+            # getBuiltinModule loads any builtin by a runtime string, so the node: names above cannot see it.
+            # A substring, not a word: 'getBuiltinModule_'.slice(0, -1) would pass a word boundary.
+            "getBuiltinModule")):
         return False
     word_start, word_end = r"(?<![A-Za-z0-9_$])", r"(?![A-Za-z0-9_$])"
     if re.search(word_start + r"(?:createRequire|dlopen|eval|Function|arguments|mainModule|binding|WebAssembly|constructor)" + word_end, text):
@@ -382,13 +385,12 @@ def agent_script_exception(cmd, agent_name, config, *, check_paths=True):
     NOT a sandbox against malicious code: network is open; NODE_OPTIONS trust is unchanged. The interpreter the
     shell would run (PATH resolved at gate time) must pass the same rule as the script: no symlink, no writable
     path component, not root -- or there is no exception, and it is never executed.
-    macOS fails closed because the permission model was not measured there.
+    macOS gets the same rule: the permission model was measured there as well (docs/agent-send-exceptions.md);
+    what keeps a typical Mac node (Homebrew, nvm: a symlink in a user-writable tree) out is the interpreter rule.
     Twin of agentScriptException in scripts/email-send-gate.mjs.
     check_paths=False is used only to DENY a recognized invocation with relative files;
     the content, path and version checks run on EVERY invocation, on both paths.
     """
-    if sys.platform == "darwin":
-        return None
     agents = config.get("agents", {}) if isinstance(config, dict) else {}
     if not agent_name or not isinstance(agents, dict) or agent_name not in agents:
         return None
@@ -1178,7 +1180,14 @@ def content_anchor(env: dict) -> str:
     # HARDERMAILGATES1019: a harder-mail send names its account (the From), a
     # non-plain body_format and, for a reply, the original message; they join
     # the canon only when present, so every other anchor stays byte-identical.
-    for key in ("account", "reply_to", "body_format"):
+    # PR #2983 (Dani B2): graph-mail.ts --signature reads the signature files
+    # at send time; their sha256 (and the address swap) joins the canon the
+    # same way, only when present. LEVELKAPUGOOGLE1201: a connector forward's
+    # original (message_id), a reply_all flag and the reply_all/forward tool
+    # (mcp_op) join the same way. PR #3247 review: the Gmail MCP's inline images
+    # and its from/mimeType/threadId/inReplyTo fields too.
+    for key in ("account", "reply_to", "body_format", "signature", "message_id", "reply_all", "mcp_op",
+                "inline_images", "from", "mime_type", "thread_id", "in_reply_to"):
         if env.get(key):
             fields[key] = env[key]
     canon = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -1386,7 +1395,11 @@ def ledger_gate(kind: str, tool_input: dict, cmd: str, tool: str = "") -> None:
 # before.
 _SENDER_FLAGS = {
     "send.py": ({"--to", "--cc", "--subject", "--body", "--attach"}, {"--no-owner-cc", "--html", "--html-wrap"}),
-    "graph-mail.ts": ({"--to", "--cc", "--subject", "--body", "--attach"}, {"--html"}),
+    # --signature / --reply-to: the sender folds both into the envelope it
+    # anchors (render "--signature", reply_to ["graph", id]), so they are its own
+    # flags like --html; without them here a signed or threaded send of the
+    # project's own sender was denied as non-canonical.
+    "graph-mail.ts": ({"--to", "--cc", "--subject", "--body", "--attach", "--reply-to"}, {"--html", "--signature"}),
 }
 _CANONICAL_RELATIVE = {"scripts/support-mail/send.py": "send.py", "scripts/graph-mail.ts": "graph-mail.ts"}
 
@@ -1725,12 +1738,26 @@ def summarize(env: dict) -> str:
         extra += f" | HTML sha256: {env['html_sha256'][:16]}"
     if env.get("attachments"):
         extra += " | Csatolmany: " + ", ".join(f"{a['name']} ({a['sha256'][:16]})" for a in env["attachments"])
+    if env.get("inline_images"):
+        extra += " | Beagyazott kep: " + ", ".join(f"cid:{i['cid']} {i['name']} ({i['sha256'][:16]})"
+                                                   for i in env["inline_images"])
+    for key, label in (("from", "Felado (from)"), ("mime_type", "mimeType"), ("thread_id", "Szal (threadId)"),
+                       ("in_reply_to", "Valasz erre (inReplyTo)")):
+        if env.get(key):
+            extra += f" | {label}: {env[key]}"
     if env.get("account"):
         extra += f" | Fiok: {env['account']}"
     if env.get("body_format"):
         extra += f" | Formatum: {env['body_format']}"
     if env.get("reply_to"):
         extra += f" | Valasz erre: {env['reply_to'][0]} / uid {env['reply_to'][1]}"
+    if env.get("mcp_op"):
+        extra += f" | Muvelet: {env['mcp_op']}"
+    if env.get("message_id"):
+        extra += f" | Eredeti level (messageId): {env['message_id']}"
+    if env.get("reply_all") is not None:
+        # Only str(True) is a reply-all; any other value is shown raw (the anchor already tells them apart).
+        extra += (" | Valasz MINDENKINEK" if env["reply_all"] == "True" else f" | replyAll mezo: {env['reply_all']}")
     return f"Cimzett: {to} | CC: {cc} | Szoveg eleje: {head}{extra}"
 
 
@@ -1880,7 +1907,10 @@ def main():
     # none of which this gate read. The envelope only shows the messageId as a
     # `to` token when `to` is empty, so this is decided on the call itself
     # (PR #2098 review: messageId + a listed `to` -> exit 0 at level 2).
-    hit = None if script_ex or tool_input.get("messageId") else standing_match(env, standing)
+    # A reply_all/forward TOOL (mcp_op) never takes the standing path, whatever key names its original,
+    # and neither does a reply with replyAll set: it reaches every participant, not the listed `to`.
+    hit = (None if script_ex or tool_input.get("messageId") or env.get("mcp_op") or env.get("reply_all") is not None
+           else standing_match(env, standing))
     if hit:
         # The list makes the address a CANDIDATE; only the owner's one-time
         # approval makes it live. Checked before the trace, because an address
@@ -1970,6 +2000,16 @@ def main():
 
 
 if __name__ == "__main__":
+    # HOOKVERDICT1202: the main branch ran. The launcher lets an exit 0 through only with this mark. The own (protected)
+    # hooks dir goes to the END of sys.path, so it shadows nothing the gate imports.
+    # A missing helper leaves no mark (the launcher then denies); it never breaks the gate itself.
+    import os, sys
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+    try:
+        import gate_verdict
+        gate_verdict.mark_entered()
+    except Exception:
+        pass
     try:
         main()
     except SystemExit:
